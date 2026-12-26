@@ -71,10 +71,21 @@ export async function POST(request: Request) {
     );
   }
 
+  const apiKey = process.env.BANTAYDOSE_API_KEY?.trim();
+  if (!apiKey) {
+    return Response.json(
+      { error: "Prediction service API key is not configured." },
+      { status: 503 },
+    );
+  }
+
   try {
     const response = await fetch(`${serviceUrl}/predict`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+      },
       body: JSON.stringify(input),
       signal: AbortSignal.timeout(5000),
       cache: "no-store",

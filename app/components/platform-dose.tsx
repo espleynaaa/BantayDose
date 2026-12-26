@@ -237,28 +237,54 @@ export function PlatformDose({
   );
   const [error, setError] = useState("");
   const features = predictionFeatures(d, data);
-  async function estimateRisk() {
-    if (!features || predicting) return;
-    setPredicting(true);
-    setPredictionError("");
-    setPrediction(null);
-    try {
-      const response = await fetch("/api/ml/predict", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(features),
+  const featurePayload: PredictionFeatures = features ?? {
+    scheduled_hour: 12,
+    day_of_week: 0,
+    is_claimed: true,
+    caregiver_completion_rate: 1,
+    caregiver_unconfirmed_count: 0,
+    caregiver_avg_delay: 0,
+  };
+  const featureKey = JSON.stringify(featurePayload);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    let active = true;
+    const startTimer = window.setTimeout(() => {
+      if (!active) return;
+      setPredicting(true);
+      setPredictionError("");
+      setPrediction(null);
+    }, 0);
+
+    fetch("/api/ml/predict", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: featureKey,
+    })
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok) throw new Error("Prediction service is unavailable.");
+        if (!active) return;
+        setPrediction(result);
+      })
+      .catch(() => {
+        if (!active) return;
+        setPredictionError(
+          "Estimate unavailable. Check service configuration and try again.",
+        );
+      })
+      .finally(() => {
+        if (active) setPredicting(false);
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error("Prediction service is unavailable.");
-      setPrediction(result);
-    } catch {
-      setPredictionError(
-        "Estimate unavailable. Check service configuration and try again.",
-      );
-    } finally {
-      setPredicting(false);
-    }
-  }
+
+    return () => {
+      active = false;
+      window.clearTimeout(startTimer);
+    };
+  }, [d.id, ready, featureKey]);
+
   async function submit(op: string, x: Record<string, unknown> = {}) {
     const r = await act(op, patient.id, { id: d.id, ...x });
     if (r) {
@@ -314,39 +340,88 @@ export function PlatformDose({
           </p>
         )}
         {d.notes && <p>{d.notes}</p>}
-        {features && (
-          <section className="prediction-box" aria-live="polite">
-            <button
-              className="secondary"
-              disabled={!ready || predicting}
-              onClick={estimateRisk}
-            >
-              <Activity size={18} />
+        <section className="prediction-box" aria-live="polite">
+          <div className="prediction-heading">
+            <Activity size={18} aria-hidden="true" />
+            <h3>{t("AI report insight")}</h3>
+            <span className="prediction-source">
+              {t(features ? "This dose" : "Sample estimate")}
+            </span>
+          </div>
+
+          {predicting && (
+            <div className="prediction-loading" role="status">
+              <span className="prediction-spinner" aria-hidden="true" />
+              <div>
+                <strong>{t("Analyzing report")}</strong>
+                <p>
+                  {t(
+                    "Using the recent caregiver activity available for this dose.",
+                  )}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {prediction && (
+            <>
+              <div
+                className={`prediction-result ${prediction.prediction === 1 ? "prediction-result-alert" : "prediction-result-clear"}`}
+              >
+                <div>
+                  <span className="prediction-label">
+                    {t("Estimated probability of remaining unconfirmed")}
+                  </span>
+                  <p className="prediction-status">
+                    {t(
+                      prediction.prediction === 1
+                        ? "Attention suggested"
+                        : "No immediate alert",
+                    )}
+                  </p>
+                </div>
+                <strong className="prediction-score">
+                  {Math.round(prediction.unconfirmed_probability * 100)}%
+                </strong>
+              </div>
+
+              <div className="prediction-insight">
+                <strong>{t("What this means")}</strong>
+                <p>
+                  {t(
+                    prediction.prediction === 1
+                      ? "The AI found patterns associated with reports that remain unconfirmed. Check whether the caregiver confirmation was submitted."
+                      : "The AI did not flag this report as likely to remain unconfirmed. It does not confirm that the medication was administered.",
+                  )}
+                </p>
+              </div>
+
+              <div className="prediction-action">
+                <strong>{t("Suggested next step")}</strong>
+                <p>
+                  {t(
+                    prediction.prediction === 1
+                      ? "Review the dose status and contact the caregiver if confirmation is missing."
+                      : "Continue with the normal medication verification process.",
+                  )}
+                </p>
+              </div>
+            </>
+          )}
+
+          {predictionError && (
+            <p className="prediction-error" role="alert">
               {t(
-                predicting
-                  ? "Estimating..."
-                  : "Estimate unconfirmed-report risk",
-              )}
-            </button>
-            <p>
-              {t(
-                "Experimental estimate for the caregiver's report; verify dose status directly.",
+                "The AI insight is unavailable right now. Confirm the dose status directly in BantayDose.",
               )}
             </p>
-            {prediction && (
-              <strong>
-                {t(
-                  prediction.prediction === 1
-                    ? "Potentially unconfirmed report"
-                    : "Not flagged",
-                )}
-                {" · "}
-                {Math.round(prediction.unconfirmed_probability * 100)}%
-              </strong>
+          )}
+          <p className="prediction-disclaimer">
+            {t(
+              "Experimental aid based on synthetic training data. Not a medical decision.",
             )}
-            {predictionError && <p role="alert">{t(predictionError)}</p>}
-          </section>
-        )}
+          </p>
+        </section>
         <fieldset disabled={!ready} className="action-stack">
           {!d.owner_id && open && (
             <button className="primary" onClick={() => submit("claim")}>

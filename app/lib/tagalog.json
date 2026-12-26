@@ -331,5 +331,15 @@
   "Transfer administrative ownership to {name}?": "Ilipat kay {name} ang pamamahala ng grupo?",
   "Remove {name} from this group?": "Alisin si {name} sa grupong ito?",
   "Approve this membership request?": "Aprubahan ang kahilingang sumali?",
-  "Decline this membership request?": "Tanggihan ang kahilingang sumali?"
+  "Decline this membership request?": "Tanggihan ang kahilingang sumali?",
+  "AI report check": "Pagsusuri ng ulat gamit ang AI",
+  "Uses recent caregiver activity to estimate whether this report may need confirmation.": "Ginagamit ang kamakailang aktibidad ng tagapag-alaga upang tantiyahin kung maaaring kailanganin ang kumpirmasyon ng ulat na ito.",
+  "Run a sample check against the deployed AI service.": "Magpatakbo ng halimbawang pagsusuri sa naka-deploy na serbisyo ng AI.",
+  "Checking report…": "Sinusuri ang ulat…",
+  "Check unconfirmed-report risk": "Suriin ang panganib ng walang kumpirmasyong ulat",
+  "Run sample check": "Patakbuhin ang halimbawang pagsusuri",
+  "Estimated unconfirmed-report risk": "Tinatantyang panganib ng walang kumpirmasyong ulat",
+  "Possible unconfirmed report — verify the dose status": "Posibleng walang kumpirmasyong ulat — tiyakin ang katayuan ng dosis",
+  "Low likelihood of an unconfirmed report": "Mababang posibilidad ng walang kumpirmasyong ulat",
+  "This is an experimental aid, not a medical decision. Confirm the dose activity directly.": "Ito ay pang-eksperimentong gabay, hindi desisyong medikal. Direktang tiyakin ang aktibidad ng dosis."
 }
