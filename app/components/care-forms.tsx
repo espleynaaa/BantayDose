@@ -1,7 +1,11 @@
 "use client";
 import { useLanguage } from "./language";
+import { ConfirmButton } from "./confirm-button";
+import { AvatarPicker, avatarSource } from "./account-avatar";
+import { PatientPortrait } from "./patient-portrait";
+import { LoadingCapsule } from "./loading-capsule";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
   type Act,
@@ -14,11 +18,13 @@ export function Form({
   submit,
   label,
   disabled = false,
+  back,
 }: {
   children: ReactNode;
   submit: (f: FormData) => Promise<unknown>;
   label: string;
   disabled?: boolean;
+  back?: { label: string; action: () => void };
 }) {
   const { t } = useLanguage();
   const [busy, setBusy] = useState(false),
@@ -36,13 +42,23 @@ export function Form({
       setBusy(false);
     }
   }
+  const submitButton = <button className="primary" disabled={busy || disabled}>
+    {busy && <LoadingCapsule />}
+    {t(busy ? "Saving…" : label)}
+  </button>;
   return (
     <form className="care-form" onSubmit={save}>
       {children}
       {error && <p role="alert">{t(error)}</p>}
-      <button className="primary" disabled={busy || disabled}>
-        {t(busy ? "Saving…" : label)}
-      </button>
+      {back ? (
+        <div className="outlined-actions">
+          <button type="button" className="secondary" disabled={busy} onClick={() => {
+            setError("");
+            back.action();
+          }}>{t(back.label)}</button>
+          {submitButton}
+        </div>
+      ) : submitButton}
     </form>
   );
 }
@@ -73,6 +89,17 @@ function Field({
     </label>
   );
 }
+const defaultZone = "Asia/Manila";
+const fallbackZones = [
+  "Africa/Johannesburg", "America/Chicago", "America/Los_Angeles", "America/New_York",
+  "America/Sao_Paulo", "America/Toronto", "Asia/Bangkok", "Asia/Dubai", "Asia/Hong_Kong",
+  "Asia/Kolkata", "Asia/Seoul", "Asia/Singapore", "Asia/Tokyo", "Australia/Perth",
+  "Australia/Sydney", "Europe/Berlin", "Europe/London", "Europe/Paris", "Pacific/Auckland",
+];
+const otherTimeZones = [...new Set(Intl.supportedValuesOf?.("timeZone") ?? fallbackZones)]
+  .filter((zone) => zone !== defaultZone && zone !== "UTC")
+  .sort();
+
 export function GroupForm({
   act,
   choose,
@@ -92,18 +119,14 @@ export function GroupForm({
       <Field name="name" label="Care group name" required />
       <label>
         {t("Time zone")}
-        <input
-          name="timezone"
-          defaultValue="Asia/Manila"
-          list="zones"
-          required
-        />
+        <select name="timezone" defaultValue={defaultZone} required>
+          <option value={defaultZone}>Asia/Manila</option>
+          <option value="UTC">UTC</option>
+          {otherTimeZones.map((zone) => (
+            <option value={zone} key={zone}>{zone.replaceAll("_", " ")}</option>
+          ))}
+        </select>
       </label>
-      <datalist id="zones">
-        {Intl.supportedValuesOf("timeZone").map((z) => (
-          <option key={z}>{z}</option>
-        ))}
-      </datalist>
     </Form>
   );
 }
@@ -125,7 +148,7 @@ export function JoinForm({ act }: { act: Act }) {
       {scanned ? (
         <>
           <p>{t("Invitation ready. Send your request for the Care Admin to approve.")}</p>
-          <button type="button" onClick={() => setUseScan(false)}>{t("Enter a code instead")}</button>
+          <button className="secondary" type="button" onClick={() => setUseScan(false)}>{t("Enter a code instead")}</button>
         </>
       ) : (
         <>
@@ -170,14 +193,29 @@ export function PatientForm({
   relationship?: string | null;
 }) {
   const { t } = useLanguage();
+  const [avatar, setAvatar] = useState("");
+  const photoInput = useRef<HTMLInputElement>(null);
   return (
     <Form
       label={onboarding ? "Continue to Medications" : "Save patient"}
       submit={async (f) => {
         const details: Record<string, unknown> = Object.fromEntries(f);
-        const image = f.get("photo") as File;
+        let image: Blob | null = f.get("photo") as File | null;
         delete details.photo;
+        delete details.avatar;
         details.picture = patient?.details.picture ?? "";
+        const source = avatarSource(avatar);
+        if (source) {
+          try {
+            const response = await fetch(source, { signal: AbortSignal.timeout(8000) });
+            if (!response.ok) throw new Error();
+            image = await response.blob();
+          } catch {
+            throw new Error("Could not load the avatar. Try again or choose another.");
+          }
+          if (!image.size || image.type !== "image/webp")
+            throw new Error("Could not load the avatar. Try again or choose another.");
+        }
         if (image?.size) {
           if (
             image.size > 150000 ||
@@ -195,14 +233,24 @@ export function PatientForm({
         if (r?.id) done(r.id);
       }}
     >
-      <label>
-        {t("Upload Photo (optional)")}
-        <input
-          type="file"
-          name="photo"
-          accept="image/png,image/jpeg,image/webp"
-        />
-      </label>
+      <details className="patient-image-options">
+        <summary>{t("Photo or avatar (optional)")}</summary>
+        {patient?.details.picture && (
+          <div className="patient-identity"><PatientPortrait patient={patient} />{t("Current profile image")}</div>
+        )}
+        <label>
+          {t("Upload Photo (optional)")}
+          <input ref={photoInput} type="file" name="photo" accept="image/png,image/jpeg,image/webp"
+            onChange={(event) => { if (event.currentTarget.files?.length) setAvatar(""); }} />
+        </label>
+        <AvatarPicker label="Choose a patient avatar" selection={{
+          value: avatar,
+          change(value) {
+            setAvatar(value);
+            if (value && photoInput.current) photoInput.current.value = "";
+          },
+        }} />
+      </details>
       <Field name="name" label="Full Name *" initial={patient?.name} required />
       <Field name="preferred" label="Preferred Name (optional)" initial={patient?.details.preferred} />
       <RelationshipSelect value={relationship} />
@@ -271,15 +319,9 @@ export function Invite({
               marginSize={4}
               title={t("Join {group}", { group: group.name })}
             />
-            <small>{t("Expires")} {new Date(i.expires_at).toLocaleString(locale, { timeZone: group.timezone })}</small>
-            <button
-              onClick={() => {
-                if (confirm(t("Revoke this invitation?")))
-                  void act("revoke", null, { id: i.id });
-              }}
-            >
-              {t("Revoke invitation")}
-            </button>
+            <small>{t("Expires")} {new Date(i.expires_at).toLocaleString(locale, { timeZone: group.timezone, hour12: true })}</small>
+            <ConfirmButton label="Revoke invitation" question={t("Revoke this invitation?")}
+              onConfirm={() => void act("revoke", null, { id: i.id })} />
           </article>
         );
       })}

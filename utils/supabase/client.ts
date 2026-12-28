@@ -7,4 +7,16 @@ export const createClient = () =>
   createBrowserClient(
     supabaseUrl!,
     supabaseKey!,
+    {
+      global: {
+        fetch: (input, init) => {
+          const timeout = AbortSignal.timeout(12000);
+          const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+          return fetch(input, {
+            ...init,
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          });
+        },
+      },
+    },
   );

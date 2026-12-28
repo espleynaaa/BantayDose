@@ -17,6 +17,7 @@ const state = {
   medications: [],
   doses: [],
   events: [],
+  schedule_changes: [],
   assignments: [],
   requests: [],
   preferences: [],
@@ -27,9 +28,16 @@ const state = {
 const calls = [];
 const pageErrors = [];
 let failWorkspace = false;
+let slowProfile = false;
+let delayedProfiles = 0;
 try {
   const context = await browser.newContext({
     viewport: { width: 360, height: 820 },
+  });
+  let predictionRequests = 0;
+  await context.route("**/api/ml/predict", (route) => {
+    predictionRequests++;
+    return route.fulfill({ json: { prediction: 0, unconfirmed_probability: 0.15 } });
   });
   await context.route("**/api/medications/lookup?*", async (route) => {
     const query = new URL(route.request().url()).searchParams;
@@ -45,9 +53,13 @@ try {
   let signupRequests = 0;
   let signupMetadata = {};
   await context.route("**/auth/v1/**", async (route) => {
-    if (new URL(route.request().url()).pathname.endsWith("/signup")) {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/signup")) {
       signupRequests++;
       signupMetadata = route.request().postDataJSON().data;
+    }
+    if (path.endsWith("/user") && route.request().method() === "PUT") {
+      signupMetadata = { ...signupMetadata, ...route.request().postDataJSON().data };
     }
     const identity = {
       id: user,
@@ -57,6 +69,7 @@ try {
       app_metadata: {},
       user_metadata: signupMetadata,
     };
+    if (path.endsWith("/user")) return route.fulfill({ json: identity });
     const token = [
       "header",
       Buffer.from(
@@ -115,8 +128,26 @@ try {
       if (failWorkspace) return route.fulfill({ status: 503, json: { message: "Workspace temporarily unavailable." } });
       return route.fulfill({ json: state });
     }
-    if (path.endsWith("care_profiles"))
-      return route.fulfill({ json: { last_group: group } });
+    if (path.endsWith("care_profiles")) {
+      if (slowProfile) {
+        delayedProfiles++;
+        await new Promise((resolve) => setTimeout(resolve, 4500));
+        return route.fulfill({ status: 503, json: { message: "Profile temporarily unavailable." } }).catch(() => {});
+      }
+      return route.fulfill({ json: { last_group: group, full_name: state.members[0]?.name ?? "Sam" } });
+    }
+    if (path.endsWith("rename_care_profile")) {
+      state.members[0].name = route.request().postDataJSON().full_name_input;
+      return route.fulfill({ json: {} });
+    }
+    if (path.endsWith("cancel_empty_care_group_setup")) {
+      assert.equal(route.request().postDataJSON().g, group);
+      assert.equal(state.groups[0].setup_step, 2);
+      calls.push("cancel_setup");
+      state.groups = [];
+      state.members = [];
+      return route.fulfill({ json: { id: group } });
+    }
     if (!path.endsWith("care_action")) return route.fulfill({ json: {} });
     const { op, x } = route.request().postDataJSON();
     calls.push(op);
@@ -141,11 +172,17 @@ try {
       ];
       state.members = [
         { user_id: user, name: "Sam", role: "admin", active: true },
-        { user_id: teammate, name: "Alex", role: "caregiver", active: true },
       ];
       result = { id: group };
     }
     if (op === "patient") {
+      if (route.request().postDataJSON().p) {
+        if (x.name === "Rejected patient name")
+          return route.fulfill({ status: 400, json: { message: "Could not save the patient profile." } });
+        Object.assign(state.patients[0], { name: x.name, details: x });
+        return route.fulfill({ json: { id: patient } });
+      }
+      state.members.push({ user_id: teammate, name: "Alex", role: "caregiver", active: true });
       state.assignments = [{ user_id: teammate, patient_id: patient }];
       state.patients = [
         { id: patient, name: x.name, details: x, archived: false },
@@ -153,7 +190,40 @@ try {
       state.groups[0].setup_step = 3;
       result = { id: patient };
     }
+    if (op === "settings") state.groups[0].name = x.name;
     if (op === "medication") {
+      if (x.id) {
+        const existing = state.medications.find((item) => item.id === x.id);
+        assert.ok(existing);
+        assert.ok(x.effective_on);
+        assert.equal(x.change_reason, "Updated prescription schedule");
+        existing.series_id ??= randomUUID();
+        const id = randomUUID();
+        const previous = { name: existing.name, details: structuredClone(existing.details) };
+        existing.superseded_at = new Date(`${x.effective_on}T00:00:00+08:00`).toISOString();
+        state.medications.push({ ...existing, id, name: x.name, details: x, superseded_at: null, effective_on: x.effective_on });
+        state.schedule_changes.unshift({
+          id: state.schedule_changes.length + 1,
+          household_id: group,
+          actor: user,
+          action: "schedule_revision",
+          subject: id,
+          created_at: new Date().toISOString(),
+          details: {
+            patient_id: patient,
+            version_id: id,
+            previous_version_id: existing.id,
+            medication_name: x.name,
+            previous,
+            updated: { name: x.name, details: structuredClone(x) },
+            effective_on: x.effective_on,
+            modified_at: new Date().toISOString(),
+            actor_id: user,
+            reason: x.change_reason,
+          },
+        });
+        return route.fulfill({ json: { id } });
+      }
       if (state.medications.length) {
         state.medications.push({
           id: randomUUID(),
@@ -277,7 +347,27 @@ try {
   await p.getByRole("button", {name:"Request membership"}).click();
   await p.getByText(/Membership request · pending/i).waitFor();
   assert.equal(await p.locator(".driver-popover").count(), 0);
+  await p.evaluate((id) => localStorage.removeItem("care-request-" + id), user);
+  await p.getByLabel("Care group name").fill("Mistaken group");
+  const timeZone = p.getByRole("combobox", { name: "Time zone", exact: true });
+  assert.equal(await timeZone.inputValue(), "Asia/Manila");
+  assert.ok(await timeZone.locator("option").count() > 20);
+  await timeZone.selectOption("Asia/Tokyo");
+  await p.getByRole("button", { name: "Create care group", exact: true }).click();
+  await sync();
+  assert.equal(state.groups[0].timezone, "Asia/Tokyo");
+  await p.getByRole("button", { name: "Cancel setup", exact: true }).click();
+  const cancelSetup = p.getByRole("dialog", { name: "Cancel setup" });
+  await cancelSetup.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.ok(!calls.includes("cancel_setup"));
+  await p.getByRole("button", { name: "Cancel setup", exact: true }).click();
+  await cancelSetup.getByRole("button", { name: "Cancel setup", exact: true }).click();
+  await p.getByRole("status").filter({ hasText: "Care group setup cancelled." }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
+  await sync();
+  assert.equal(await p.getByRole("button", { name: "Resume setup for Mistaken group" }).count(), 0);
   await p.getByLabel("Care group name").fill("Our family");
+  assert.equal(await timeZone.inputValue(), "Asia/Manila");
   await p
     .getByRole("button", { name: "Create care group", exact: true })
     .click();
@@ -285,6 +375,26 @@ try {
   await p.getByRole("heading", { name: "Who are you caring for?" }).waitFor();
   await fits("Patient setup");
   await p.getByText("Step 2 of 4", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Back to care group details" }).click();
+  await p.getByRole("heading", { name: "Care group details" }).waitFor();
+  assert.equal(await p.getByLabel("Care group name").inputValue(), "Our family");
+  await p.getByLabel("Care group name").fill("Discard this change");
+  await p.getByRole("button", { name: "Cancel changes", exact: true }).click();
+  assert.equal(state.groups[0].name, "Our family");
+  await p.getByRole("button", { name: "Back to care group details" }).click();
+  await p.getByLabel("Care group name").fill("Our family care");
+  await p.getByRole("button", { name: "Save and continue to patient setup" }).click();
+  await p.getByRole("heading", { name: "Who are you caring for?" }).waitFor();
+  assert.equal(state.groups[0].name, "Our family care");
+  await p.evaluate((id) => localStorage.removeItem("care-request-" + id), user);
+  await p.getByRole("button", { name: "Finish setup later" }).click();
+  await p.getByRole("button", { name: "Resume setup for Our family care" }).waitFor();
+  await p.reload();
+  await sync();
+  await p.getByRole("button", { name: "Resume setup for Our family care" }).click();
+  await p.getByRole("heading", { name: "Who are you caring for?" }).waitFor();
+  assert.equal(state.groups.length, 1);
+  assert.equal(calls.filter((op) => op === "create").length, 2);
   assert.equal(
     await p.getByLabel("Date of birth (optional)").isVisible(),
     false,
@@ -314,12 +424,24 @@ try {
   await p.locator(".profile summary").click();
   await p.getByRole("combobox", { name: "Wika" }).selectOption("en");
   await p.keyboard.press("Escape");
+  await p.getByText("Photo or avatar (optional)", { exact: true }).click();
+  const patientAvatars = p.getByRole("group", { name: /Choose a patient avatar/ });
+  assert.equal(await patientAvatars.getByRole("radio").count(), 6);
+  const patientPhoto = p.getByLabel("Upload Photo (optional)");
+  await patientPhoto.setInputFiles("public/avatars/girl.webp");
+  await patientAvatars.getByRole("radio", { name: "Older woman" }).check();
+  assert.equal(await patientPhoto.evaluate(el => el.files.length), 0);
+  await fits("Patient avatar picker");
   const next = p.getByRole("button", { name: "Continue to Medications" });
   await next.click();
   assert.ok(!calls.includes("patient"));
   await p.getByLabel("I confirm that I have permission").check();
   await next.click();
+  await p.locator(".success-toast").getByText("Patient profile added.", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
   await p.getByLabel("Search medication").fill("diphenhydramine 12.5");
+  assert.equal(await p.getByRole("button", { name: "Cancel setup", exact: true }).count(), 0);
+  assert.match(state.patients[0].details.picture, /^data:image\/webp;base64,/);
   await p.getByText(/Some matching entries need source review/).waitFor();
   assert.equal(await p.getByRole("button", { name: /Diphenhydramine.*30 mL/ }).count(), 0);
   await p.getByRole("button", { name: /Diphenhydramine.*60 mL/ }).waitFor();
@@ -331,34 +453,67 @@ try {
     "5 mg (as besilate/camsylate)",
   );
   assert.equal(
-    await p.getByLabel("Prescribed dose per administration").inputValue(),
+    await p.getByLabel("Dose quantity").inputValue(),
     "",
   );
   assert.ok(
     await p
-      .getByRole("button", { name: "Save medication schedule" })
+      .getByRole("button", { name: "Continue to schedule" })
       .isDisabled(),
   );
   await p.getByLabel("I verified the name").check();
-  await p
-    .getByLabel("Prescribed dose per administration")
-    .fill("Recorded instructions");
+  await p.getByRole("button", { name: "Continue to schedule" }).click();
+  await p.locator(".med-schedule-summary").getByText("Amlodipine", { exact: true }).waitFor();
+  assert.equal(await p.getByLabel("Prescribed dose unit").inputValue(), "tablet");
+  assert.deepEqual(await p.getByLabel("Prescribed dose unit").locator("option").allTextContents(), ["Tablet"]);
+  await p.getByLabel("Dose quantity").fill("0");
   await p.getByLabel("Specific days of the week").check();
   await p.getByLabel("Mon", { exact: true }).check();
   await p.getByLabel("Administration time 1").fill("08:00");
   await p.getByRole("button", { name: "Add Time" }).click();
   await p.getByLabel("Administration time 2").fill("19:00");
   assert.equal(await p.getByLabel("End date").count(), 0);
-  await p.getByRole("button", { name: "Save medication schedule" }).click();
+  await p.getByRole("button", { name: "Review medication and schedule" }).click();
+  await p.getByRole("alert").filter({ hasText: "Enter a prescribed quantity greater than zero." }).waitFor();
+  await p.getByLabel("Dose quantity").fill("1/0");
+  await p.getByRole("button", { name: "Review medication and schedule" }).click();
+  await p.getByRole("alert").filter({ hasText: "Enter a prescribed quantity greater than zero." }).waitFor();
+  await p.getByLabel("Dose quantity").fill("1/2");
+  await p.getByRole("button", { name: "Review medication and schedule" }).click();
+  await p.locator(".med-review").getByText("1/2 tablet", { exact: true }).waitFor();
+  await p.locator(".med-review").getByText("8:00 AM, 7:00 PM · Manila time", { exact: true }).waitFor();
+  await p.locator(".med-review").getByText("On", { exact: true }).waitFor();
+  await fits("Medication review on a phone");
+  assert.equal(calls.includes("medication"), false);
+  assert.equal(await p.getByText("Medication added. Schedule saved.").count(), 0);
+  await p.getByRole("button", { name: "Back to schedule" }).click();
+  assert.equal(await p.getByLabel("Administration time 2").inputValue(), "19:00");
+  assert.equal(await p.getByLabel("Prescribed dose unit").inputValue(), "tablet");
+  assert.equal(await p.getByLabel("Dose quantity").inputValue(), "1/2");
+  assert.equal(await p.getByLabel("Mon", { exact: true }).isChecked(), true);
+  await p.getByRole("button", { name: "Back to medication details" }).click();
+  assert.equal(await p.getByLabel("I verified the name").isChecked(), true);
+  await p.getByRole("button", { name: "Continue to schedule" }).click();
+  await p.getByRole("button", { name: "Review medication and schedule" }).click();
+  await p.getByRole("button", { name: "Confirm and save medication" }).click();
+  await p.getByRole("status").filter({ hasText: "Medication added. Schedule saved." }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
+  assert.equal(await p.getByText("Medication added. Schedule saved.").count(), 0);
   await p.getByLabel("Search medication").fill("lookup failure");
+  assert.equal(state.medications[0].details.dosage, "1/2 tablet");
   await p.getByRole("button", { name: "Try again", exact: true }).waitFor();
   await p.getByRole("button", { name: "Enter medication manually" }).click();
   await p.getByLabel("Medication name").fill("Manual medication");
   await p.getByLabel("Medication strength").fill("Package strength");
   await p.getByLabel("Pharmaceutical form").fill("Capsule");
-  await p
-    .getByLabel("Prescribed dose per administration")
-    .fill("Recorded instructions");
+  await p.getByLabel("I verified the name").check();
+  await p.getByLabel("Pharmaceutical form").fill("Drops");
+  assert.equal(await p.getByLabel("I verified the name").isChecked(), false);
+  await p.getByLabel("I verified the name").check();
+  await p.getByRole("button", { name: "Continue to schedule" }).click();
+  assert.equal(await p.getByLabel("Prescribed dose unit").inputValue(), "");
+  await p.getByLabel("Prescribed dose unit").selectOption("mL");
+  await p.getByLabel("Dose quantity").fill("0.5");
   await p.getByLabel("Administration time 1").fill("08:00");
   await p.getByLabel("Custom interval").check();
   await p.getByLabel("Repeat every (days)").fill("2");
@@ -366,8 +521,12 @@ try {
   await p
     .getByLabel("End date")
     .fill(await p.getByLabel("Start date").inputValue());
-  await p.getByRole("button", { name: "Save medication schedule" }).click();
-  await p.getByText("Manual medication · Recorded instructions").waitFor();
+  await p.getByText("Additional Options", { exact: true }).click();
+  await p.getByLabel("Upcoming and overdue reminders").uncheck();
+  await p.getByRole("button", { name: "Review medication and schedule" }).click();
+  await p.locator(".med-review").getByText("Off", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Confirm and save medication" }).click();
+  await p.getByText("Manual medication · 0.5 mL").waitFor();
   await p.getByRole("button", { name: "Continue to invitations" }).click();
   await p.getByText("Step 4 of 4", { exact: true }).waitFor();
   await p.getByRole("button", { name: "Generate invitation" }).click();
@@ -376,6 +535,13 @@ try {
   assert.equal(await p.locator(".invite-card svg").count(), 1);
   await p.getByRole("button", { name: "Skip for now" }).click();
   await sync();
+  slowProfile = true;
+  await p.evaluate((id) => localStorage.removeItem("care-request-" + id), user);
+  await p.reload();
+  await sync();
+  await p.getByRole("heading", { name: "Today", exact: true }).waitFor();
+  slowProfile = false;
+  assert.ok(delayedProfiles > 0, "Workspace opened after a stalled profile lookup");
   // An unbroken name stresses the banner, menu, and patient selector at narrow widths.
   state.members[0].name = "Sam" + "a".repeat(65);
   state.patients[0].details.preferred = "Rosa" + "b".repeat(65);
@@ -394,16 +560,91 @@ try {
     }
     console.log("PASS authenticated layout at " + width + "px");
   }
+  await p.waitForURL("**/#family");
   await p.reload();
-  await p.getByRole("heading", { name: "Family", exact: true }).waitFor({ timeout: 6000 });
+  await sync();
+  await p.getByRole("heading", { name: "Family", exact: true }).waitFor();
+  await p.locator('.patient-portrait[src^="data:image/webp;base64,"]').waitFor();
+  const layout = p.getByRole("group", { name: "Family layout" });
+  await layout.getByRole("button", { name: "Tabbed view" }).click();
+  const familyTabs = p.getByRole("tablist", { name: "Family sections" });
+  const overview = familyTabs.getByRole("tab", { name: "Overview", exact: true });
+  await overview.focus();
+  await p.keyboard.press("ArrowRight");
+  await p.getByRole("tabpanel", { name: "Caregivers" }).waitFor();
+  assert.equal(await p.getByRole("heading", { name: "Patient profile" }).count(), 0);
+  await p.keyboard.press("End");
+  await p.getByRole("tabpanel", { name: "Requests" }).waitFor();
+  await p.keyboard.press("Home");
+  await p.getByRole("tabpanel", { name: "Overview" }).waitFor();
+  await p.setViewportSize({ width: 320, height: 800 });
+  await fits("Tabbed Family at 320px");
+  await p.reload();
+  await sync();
+  assert.equal(await layout.getByRole("button", { name: "Tabbed view" }).getAttribute("aria-pressed"), "true");
+  await layout.getByRole("button", { name: "All sections" }).click();
+  await p.getByRole("heading", { name: "Membership requests" }).waitFor();
+  await layout.getByRole("button", { name: "Tabbed view" }).click();
   await p.getByRole("button", { name: "Edit profile" }).click();
   await p.getByLabel("Full Name *").fill("Unsaved edit");
   await p.getByRole("button", { name: "Cancel patient changes" }).click();
   assert.equal(state.patients[0].name, "Patient One");
+  await p.getByRole("button", { name: "Edit profile" }).click();
+  await p.getByLabel("Full Name *").fill("Rejected patient name");
+  await p.getByLabel("I confirm that I have permission").check();
+  await p.getByRole("button", { name: "Save patient", exact: true }).click();
+  await p.getByRole("alert").filter({ hasText: "Could not save the patient profile." }).waitFor();
+  assert.equal(await p.locator(".success-toast").count(), 0);
+  await p.getByLabel("Full Name *").fill("Patient One Updated");
+  await p.getByRole("button", { name: "Save patient", exact: true }).click();
+  await p.locator(".success-toast").getByText("Patient profile updated.", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
   await p.getByRole("link", { name: "Medications" }).click();
+  await p.getByText("8:00 AM, 7:00 PM · Manila time", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Discontinue", exact: true }).first().click();
+  const discontinueDialog = p.getByRole("dialog", { name: "Discontinue" });
+  await discontinueDialog.getByText("Discontinue this schedule? Earlier records are preserved.").waitFor();
+  await discontinueDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(calls.includes("stop"), false);
   await p.getByRole("button", { name: "Add medication" }).click();
   await p.getByRole("button", { name: "Cancel medication changes" }).click();
   assert.equal(state.medications.length, 2);
+  await p.getByRole("article").filter({ has: p.getByRole("heading", { name: /Manual medication/ }) })
+    .getByRole("button", { name: "Edit schedule", exact: true }).click();
+  assert.ok(await p.getByLabel("Medication strength").isVisible());
+  assert.equal(await p.getByLabel("Dose quantity").inputValue(), "0.5");
+  assert.equal(await p.getByLabel("Prescribed dose unit").inputValue(), "mL");
+  assert.equal(await p.getByRole("list", { name: "Medication setup progress" }).count(), 0);
+  assert.equal(await p.getByLabel("Start date", { exact: true }).getAttribute("readonly"), "");
+  assert.equal(await p.getByRole("radio", { name: /^Tomorrow/ }).isChecked(), true);
+  await p.getByLabel("Reason for change").fill("Updated prescription schedule");
+  await p.locator('input[type="time"]').first().fill("09:30");
+  await p.getByRole("radio", { name: /^Today ·/ }).check();
+  await p.getByRole("button", { name: "Review changes", exact: true }).click();
+  const reviewedDoses = p.getByRole("checkbox", { name: "I reviewed affected doses and confirmed when this change should take effect." });
+  await reviewedDoses.waitFor();
+  await p.getByRole("button", { name: "Confirm schedule update", exact: true }).click();
+  assert.equal(state.medications.length, 2);
+  await p.getByRole("button", { name: "Back to schedule edits", exact: true }).click();
+  assert.equal(await p.getByLabel("Reason for change").inputValue(), "Updated prescription schedule");
+  await p.getByRole("radio", { name: /^Tomorrow/ }).check();
+  await p.getByRole("button", { name: "Review changes", exact: true }).click();
+  await p.getByRole("heading", { name: "Update medication schedule" }).waitFor();
+  await p.getByRole("heading", { name: "Current schedule" }).waitFor();
+  assert.equal(state.medications.length, 2);
+  await p.getByRole("button", { name: "Confirm schedule update", exact: true }).click();
+  await p.getByRole("status").filter({ hasText: "Medication schedule updated." }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
+  assert.equal(state.medications.length, 3);
+  await p.locator(".medication-version-history summary").click();
+  await p.getByText("Updated prescription schedule", { exact: false }).waitFor();
+  await p.getByRole("link", { name: "History", exact: true }).click();
+  await p.getByRole("button", { name: "Schedule changes", exact: true }).click();
+  await p.getByText("Medication schedule updated", { exact: true }).waitFor();
+  await p.getByText("Effective:", { exact: false }).waitFor();
+  await p.getByText("Updated by Sam", { exact: false }).waitFor();
+  await p.getByText("Updated prescription schedule", { exact: false }).waitFor();
+  await p.getByText(/8:00 AM\s*→\s*9:30 AM/).waitFor();
   await p.setViewportSize({ width: 667, height: 320 });
   await p.locator(".profile summary").click();
   const signOut = p.getByRole("button", { name: "Sign Out" });
@@ -417,7 +658,7 @@ try {
   assert.equal(await p.locator(".profile[open]").count(), 0);
   await p.locator(".profile summary").click();
   await p.getByRole("button", { name: "Switch Care Group" }).click();
-  await p.getByRole("button", { name: "Our family · Care Admin" }).click();
+  await p.getByRole("button", { name: "Our family care · Care Admin" }).click();
   await sync();
   await p.getByRole("heading", { name: "Today", exact: true }).waitFor();
   await p.getByRole("link", { name: "Today", exact: true }).click();
@@ -434,12 +675,118 @@ try {
   await p.getByRole("button", { name: "Refresh", exact: true }).click();
   await sync();
   await p.setViewportSize({ width: 320, height: 568 });
+  const originalDoses = state.doses;
+  const dateField = p.locator('input[aria-label="Schedule date"]');
+  const todayValue = await dateField.inputValue();
+  const earlierDose = { ...originalDoses[0], id: randomUUID(), outcome: "given",
+    scheduled_at: new Date(Date.parse(state.now) - 86400000).toISOString() };
+  const upcomingDose = { ...originalDoses[0], id: randomUUID(),
+    scheduled_at: new Date(Date.parse(state.now) + 86400000).toISOString() };
+  state.doses = [...originalDoses, earlierDose, upcomingDose];
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await sync();
+  await p.getByRole("button", { name: "Previous day", exact: true }).click();
+  await p.getByRole("heading", { name: "Daily Schedule", exact: true }).waitFor();
+  await p.locator(`time[datetime="${earlierDose.scheduled_at}"]`).waitFor();
+  assert.equal(await p.getByRole("link", { name: "Today", exact: true }).getAttribute("aria-current"), "page");
+  await fits("Daily Schedule date controls on a phone");
+  await p.getByRole("button", { name: "Back to today", exact: true }).click();
+  assert.equal(await dateField.inputValue(), todayValue);
+  await p.getByRole("button", { name: "Next day", exact: true }).click();
+  await p.locator(`time[datetime="${upcomingDose.scheduled_at}"]`).waitFor();
+  assert.ok(await p.getByRole("button", { name: "Next day", exact: true }).isDisabled());
+  assert.equal(await p.getByRole("button", { name: "Record as given", exact: true }).count(), 0);
+  await dateField.fill(todayValue);
+  await p.getByRole("heading", { name: "Today", exact: true }).waitFor();
+  state.doses = [];
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await p.getByText("No doses scheduled today", { exact: true }).waitFor();
+  assert.equal(await p.getByRole("progressbar").count(), 0);
+  await p.getByRole("link", { name: "View medications", exact: true }).click();
+  await p.getByRole("heading", { name: "Medications", exact: true }).waitFor();
+  state.doses = [
+    ...originalDoses,
+    ...["given", "not_given", "given", "not_given", "verify"]
+      .map((outcome) => ({ ...originalDoses[0], id: randomUUID(), outcome })),
+  ];
+  await p.getByRole("link", { name: "Today", exact: true }).click();
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const rows = p.locator(".schedule-row");
+  await rows.nth(5).waitFor();
+  await p.getByRole("button", { name: "Pending doses", exact: true }).click();
+  assert.equal(await rows.count(), 2);
+  await p.getByText("Needs verification", { exact: true }).waitFor();
+  assert.equal(await p.getByRole("progressbar").getAttribute("max"), "6");
+  await fits("Today with a dose filter");
+  await p.getByRole("button", { name: "All doses", exact: true }).click();
+  await rows.nth(5).waitFor();
+  state.doses = originalDoses;
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await p.getByRole("button", { name: "Pending doses", exact: true }).waitFor({ state: "detached" });
+  await sync();
+  const openDisplayPreferences = async () => {
+    await p.locator(".profile summary").click();
+    await p.getByRole("button", { name: "My Account", exact: true }).click();
+  };
+  await openDisplayPreferences();
+  const accountName = p.getByLabel("Full name", { exact: true });
+  await accountName.fill("Sam Updated");
+  await p.getByRole("button", { name: "Save full name" }).click();
+  await p.locator(".success-toast").getByText("Your name was updated.", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Dismiss notification" }).click();
+  const accountAvatars = p.getByRole("group", { name: /Choose your avatar/ });
+  assert.ok(await accountAvatars.getByRole("radio", { name: "Older woman" }).isChecked());
+  await accountAvatars.getByRole("radio", { name: "Man", exact: true }).check();
+  await p.getByRole("button", { name: "Save avatar", exact: true }).click();
+  await p.locator(".success-toast").getByText("Avatar saved.", { exact: true }).waitFor();
+  await p.locator('.profile summary img[src="/avatars/man.webp"]').waitFor();
+  const insightsSetting = p.getByRole("checkbox", { name: "Show AI report insights" });
+  assert.equal(await insightsSetting.isChecked(), true);
+  await insightsSetting.uncheck();
+  await p.reload();
+  await sync();
+  await openDisplayPreferences();
+  await p.locator('.profile summary img[src="/avatars/man.webp"]').waitFor();
+  assert.ok(await accountAvatars.getByRole("radio", { name: "Man", exact: true }).isChecked());
+  await accountAvatars.getByRole("button", { name: "Clear selection" }).click();
+  await p.getByRole("button", { name: "Remove avatar", exact: true }).click();
+  await p.locator(".success-toast").getByText("Avatar removed.", { exact: true }).waitFor();
+  assert.equal(await p.locator(".profile summary img").count(), 0);
+  await accountAvatars.getByRole("radio", { name: "Older woman" }).check();
+  await p.getByRole("button", { name: "Save avatar", exact: true }).click();
+  await p.locator('.profile summary img[src="/avatars/older-woman.webp"]').waitFor();
+  assert.equal(await insightsSetting.isChecked(), false);
+  await p.getByRole("button", { name: "Back", exact: true }).click();
   await p.getByRole("button", { name: "I’ll handle this" }).click();
   await p.getByRole("button", { name: "Record as given", exact: true }).click();
   await p.getByRole("dialog").getByRole("heading", { name: "Check before recording" }).waitFor();
+  assert.equal(await p.locator(".prediction-box").count(), 0);
+  assert.equal(predictionRequests, 0);
   await p.getByRole("button", { name: "Close", exact: true }).click();
   assert.equal(calls.includes("given"), false);
+  await openDisplayPreferences();
+  await insightsSetting.check();
+  await p.getByRole("button", { name: "Back", exact: true }).click();
   await p.getByRole("button", { name: /Amlodipine/ }).click();
+  await p.getByText("15%", { exact: true }).waitFor();
+  assert.ok(predictionRequests > 0);
+  const doseDetails = p.getByRole("dialog", { name: "Dose details" });
+  const dialogHeading = doseDetails.getByRole("heading", { name: "Dose details" });
+  const closeDose = doseDetails.getByRole("button", { name: "Close" });
+  for (const width of [320, 1200]) {
+    await p.setViewportSize({ width, height: 440 });
+    await doseDetails.locator(".dialog-body").evaluate((body) => { body.scrollTop = 0; });
+    const headingBefore = await dialogHeading.boundingBox();
+    const closeBefore = await closeDose.boundingBox();
+    const position = await doseDetails.locator(".dialog-body").evaluate((body) => {
+      body.scrollTop = body.scrollHeight;
+      return body.scrollTop;
+    });
+    assert.ok(position > 0);
+    assert.deepEqual(await dialogHeading.boundingBox(), headingBefore);
+    assert.deepEqual(await closeDose.boundingBox(), closeBefore);
+  }
+  await p.setViewportSize({ width: 320, height: 568 });
   await p.keyboard.press("Escape");
   assert.equal(await p.getByRole("dialog").count(), 0);
   await p.getByRole("button", { name: /Amlodipine/ }).click();
@@ -466,14 +813,19 @@ try {
   await p.getByRole("link", { name: "Medications" }).click();
   assert.equal(await p.getByRole("button", { name: "Add medication" }).count(), 0);
   await p.getByRole("link", { name: "Family" }).click();
+  await p.getByRole("tab", { name: "Overview" }).waitFor();
+  assert.equal(await p.getByRole("tab").count(), 2);
   assert.equal(await p.getByRole("button", { name: "Edit profile" }).count(), 0);
   assert.equal(await p.getByRole("button", { name: "Generate invitation" }).count(), 0);
   await p.locator(".profile summary").click();
   await p.getByRole("combobox", { name: "Language" }).selectOption("tl");
   await p.getByRole("button", { name: "Maikling gabay" }).click();
   await p.locator(".driver-popover-title").filter({ hasText: "Maligayang pagdating sa BantayDose" }).waitFor();
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 6; step++) {
     await p.getByRole("button", { name: "Susunod", exact: true }).click();
+    if (step === 0) await p.locator(".driver-popover-description").filter({ hasText: "Bumalik sa ngayon" }).waitFor();
+    if (step === 2) await p.locator(".driver-popover-description").filter({ hasText: "pagbabago ng iskedyul" }).waitFor();
+    if (step === 4) await p.locator(".driver-popover-description").filter({ hasText: "QR code" }).waitFor();
   }
   await p.getByRole("button", { name: "Tapos na" }).click();
   await p.locator(".driver-popover").waitFor({ state: "detached" });

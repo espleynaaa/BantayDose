@@ -13,21 +13,31 @@ const portraits = [
   { id: "older-man", label: "Older man" },
 ] as const;
 
-export function AccountAvatar({ id, size = 38 }: { id: unknown; size?: number }) {
+export function avatarSource(id: unknown) {
   const portrait = portraits.find((item) => item.id === id);
-  if (!portrait) return null;
+  return portrait ? `/avatars/${portrait.id}.webp` : null;
+}
+
+export function AccountAvatar({ id, size = 38 }: { id: unknown; size?: number }) {
+  const source = avatarSource(id);
+  if (!source) return null;
   return (
-    <Image className="avatar" src={`/avatars/${portrait.id}.webp`} alt=""
+    <Image className="avatar" src={source} alt=""
       width={size} height={size} unoptimized />
   );
 }
 
-export function AvatarPicker() {
+export function AvatarPicker({ label = "Choose your avatar", selection }: {
+  label?: string;
+  selection?: { value: string; change: (value: string) => void };
+} = {}) {
   const { t } = useLanguage();
-  const [selected, setSelected] = useState("");
+  const [internal, setInternal] = useState("");
+  const selected = selection?.value ?? internal;
+  const setSelected = selection?.change ?? setInternal;
   return (
     <fieldset className="avatar-picker">
-      <legend>{t("Choose your avatar")} <span>{t("(optional)")}</span></legend>
+      <legend>{t(label)} <span>{t("(optional)")}</span></legend>
       <div className="avatar-options">
         {portraits.map(({ id, label }) => (
           <label key={id}>

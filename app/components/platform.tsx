@@ -2,7 +2,9 @@
 import { useLanguage, LanguagePicker, notificationText } from "./language";
 
 import { PatientPortrait } from "./patient-portrait";
-import { useEffect, useRef, useState } from "react";
+import { ConfirmButton } from "./confirm-button";
+import { LoadingCapsule } from "./loading-capsule";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Bell,
   CalendarDays,
@@ -16,6 +18,12 @@ import {
   WifiOff,
   ChevronDown,
   ChevronRight,
+  ChevronLeft,
+  Pencil,
+  UserRoundPlus,
+  Archive,
+  CircleCheck,
+  X,
 } from "lucide-react";
 import { Brand } from "./sign-in";
 import { AccountDetails } from "./account-login";
@@ -26,9 +34,12 @@ import {
   type Act,
   type Group,
   type Patient,
+  type ScheduleChange,
   usePlatform,
   displayTime,
+  displayScheduleTime,
   localDay,
+  offsetCalendarDay,
   timeZoneLabel,
 } from "../lib/platform";
 import {
@@ -48,6 +59,65 @@ const tabs = [
   { name: "History", icon: History },
   { name: "Family", icon: UsersRound },
 ];
+const familyTabs = ["Overview", "Caregivers", "Invitations", "Requests"] as const;
+type FamilyTab = (typeof familyTabs)[number];
+const familyLayoutKey = "bantaydose-family-layout";
+const minimumDosesForFilter = 6;
+const careGroupsHash = "#care-groups";
+const scheduleHistoryFields = [
+  ["strength", "Medication strength"], ["form", "Pharmaceutical form"],
+  ["dosage", "Prescribed dose per administration"], ["frequency", "Frequency"],
+  ["weekdays", "Selected weekdays"], ["interval", "Repeat interval"],
+  ["times", "Scheduled times"], ["start", "Start date"], ["end", "End date"],
+  ["instructions", "Special instructions"], ["remind", "Reminder preferences"],
+  ["stopped", "Schedule status"],
+] as const;
+function scheduleValue(value: unknown, key: string, locale: string, t: (value: string) => string) {
+  if (Array.isArray(value)) return key === "times"
+    ? value.map((time) => displayScheduleTime(String(time), locale)).join(", ")
+    : value.join(", ");
+  if (value === null || value === undefined || value === "") return "—";
+  if (key === "stopped" && typeof value === "boolean") return t(value ? "Discontinued" : "Active");
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+function changedScheduleFields(change: ScheduleChange, locale: string, t: (value: string) => string) {
+  const before: Record<string, unknown> = { ...change.details.previous.details, name: change.details.previous.name, stopped: change.details.previous.stopped };
+  const after: Record<string, unknown> = { ...change.details.updated.details, name: change.details.updated.name, stopped: change.details.updated.stopped };
+  return [
+    ["name", "Medication name"] as const,
+    ...scheduleHistoryFields,
+  ].filter(([key]) => JSON.stringify(before[key]) !== JSON.stringify(after[key]))
+    .map(([key, label]) => ({ label, before: scheduleValue(before[key], key, locale, t), after: scheduleValue(after[key], key, locale, t) }));
+}
+function ScheduleChangeSummary({ change, data, locale, zone, t }: {
+  change: ScheduleChange;
+  data: Data;
+  locale: string;
+  zone: string;
+  t: (value: string) => string;
+}) {
+  const actor = data.members.find((member) => member.user_id === change.actor)?.name ?? t("Caregiver");
+  const changed = changedScheduleFields(change, locale, t);
+  return (
+    <article className="history-entry schedule-history-entry" key={change.id}>
+      <strong>{t(change.action === "stop" ? "Medication discontinued" : "Medication schedule updated")}</strong>
+      <span>{change.details.medication_name}</span>
+      <dl className="history-change-values">
+        {changed.map((field) => (
+          <div key={field.label}>
+            <dt>{t(field.label)}</dt>
+            <dd><del>{field.before}</del><span aria-hidden="true"> → </span><strong>{field.after}</strong></dd>
+          </div>
+        ))}
+      </dl>
+      <span>{t("Effective")}: {new Date(`${change.details.effective_on}T12:00:00`).toLocaleDateString(locale, { timeZone: zone, dateStyle: "long" })}</span>
+      <span>{t("Updated by")} {actor} · {new Date(change.created_at).toLocaleString(locale, { timeZone: zone, hour12: true })}</span>
+      {change.details.reason && <span>{t("Reason for change")}: {change.details.reason}</span>}
+      <span className="history-category schedule-category">{t("Schedule change")}</span>
+    </article>
+  );
+}
 function tabFromUrl() {
   return tabs.find((t) => "#" + t.name.toLowerCase() === location.hash)?.name ?? "Today";
 }
@@ -67,27 +137,52 @@ export function Platform({
   const { data, act } = s;
   const group = data?.groups.find((g) => g.id === s.group);
   const profileMenu = useRef<HTMLDetailsElement>(null);
+  const toastRef = useRef<HTMLDivElement>(null);
+  const [success, setSuccess] = useState<{ message: string } | null>(null);
+  function notifySuccess(message: string) {
+    setSuccess({ message });
+  }
+  const insightsKey = "bantaydose-ai-insights-" + user;
+  const [showInsights, setShowInsights] = useState(() => {
+    try { return localStorage.getItem(insightsKey) !== "hidden"; }
+    catch { return true; }
+  });
+  useEffect(() => {
+    if (!success) return;
+    const timeout = setTimeout(() => {
+      if (!toastRef.current?.matches(":hover, :focus-within")) setSuccess(null);
+    }, 8000);
+    return () => clearTimeout(timeout);
+  }, [success]);
   const [replay, setReplay] = useState(0);
   const [tab, setTab] = useState(tabFromUrl),
     [panel, setPanel] = useState(() =>
-      new URLSearchParams(location.search).has("invite")
+      location.hash === careGroupsHash || new URLSearchParams(location.search).has("invite")
         ? "Switch Care Group"
         : "",
     ),
     [patientId, setPatient] = useState(""),
     [selected, setSelected] = useState<{ id: string; review?: boolean } | null>(null);
   const [edit, setEdit] = useState("");
+  const [familySection, setFamilySection] = useState<FamilyTab>("Overview");
+  const [historyFilter, setHistoryFilter] = useState<"all" | "dose" | "schedule" | "handoff">("all");
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const [selectedDay, setSelectedDay] = useState("");
+  const [editingSetupGroup, setEditingSetupGroup] = useState("");
   useEffect(() => {
     const changed = () => {
-      if (!new URLSearchParams(location.search).has("invite")) setPanel("");
+      if (!new URLSearchParams(location.search).has("invite"))
+        setPanel(location.hash === careGroupsHash ? "Switch Care Group" : "");
       setTab(tabFromUrl());
+      setSelectedDay("");
+      setPendingOnly(false);
       setEdit("");
       setSelected(null);
     };
     const hash = () => {
       if (location.hash === "#main") return;
       setTab(tabFromUrl());
-      setPanel("");
+      setPanel(location.hash === careGroupsHash ? "Switch Care Group" : "");
       setSelected(null);
       setEdit("");
     };
@@ -116,26 +211,55 @@ export function Platform({
     data?.medications.filter((m) => m.patient_id === patient?.id) ?? [];
   const doses =
     data?.doses.filter((d) => meds.some((m) => m.id === d.medication_id)) ?? [];
-  const today = doses.filter(
+  const scheduleChanges = (data?.schedule_changes ?? []).filter((change) => change.details.patient_id === patient?.id);
+  const handoffKinds = new Set(["request", "accept", "reject", "reassigned"]);
+  const doseEvents = (data?.events ?? []).filter((event) => doses.some((dose) => dose.id === event.dose_id));
+  const historyItems = [
+    ...(historyFilter === "all" || historyFilter === "schedule"
+      ? scheduleChanges.map((change) => ({ type: "schedule" as const, at: change.created_at, change })) : []),
+    ...(historyFilter !== "schedule" || doseEvents.some((event) => event.kind === "schedule_cancelled")
+      ? doseEvents.filter((event) => historyFilter === "all"
+        || historyFilter === "schedule" && event.kind === "schedule_cancelled"
+        || historyFilter === "handoff" && handoffKinds.has(event.kind)
+        || historyFilter === "dose" && !handoffKinds.has(event.kind) && event.kind !== "schedule_cancelled")
+        .map((event) => ({ type: "dose" as const, at: event.occurred_at, event })) : []),
+  ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const today = group && data ? localDay(data.now, group.timezone) : "";
+  const lastAvailableDay = today ? offsetCalendarDay(today, 1) : "";
+  const scheduleDay = selectedDay || today;
+  const isToday = scheduleDay === today;
+  const scheduleDate = new Date(`${scheduleDay}T00:00:00Z`);
+  const scheduledDoses = doses.filter(
     (d) =>
       !d.cancelled &&
       group &&
-      data &&
-      localDay(d.scheduled_at, group.timezone) ===
-        localDay(data.now, group.timezone),
+      localDay(d.scheduled_at, group.timezone) === scheduleDay,
   );
-  const done = today.filter((d) => d.outcome === "given").length;
+  const done = scheduledDoses.filter((d) => d.outcome === "given").length;
+  const showDoseFilter = scheduledDoses.length >= minimumDosesForFilter;
+  const visibleDoses = showDoseFilter && pendingOnly
+    ? scheduledDoses.filter((d) => !d.outcome || d.outcome === "verify")
+    : scheduledDoses;
   const chosen = doses.find((d) => d.id === selected?.id);
+  function changeScheduleDay(day: string) {
+    setSelectedDay(day === today ? "" : day);
+    setPendingOnly(false);
+    setSelected(null);
+  }
   function changeGroup(id: string) {
     history.replaceState(null, "", location.pathname);
     s.choose(id);
     setPanel("");
     setTab("Today");
     setPatient("");
+    setPendingOnly(false);
+    setSelectedDay("");
+    setEditingSetupGroup("");
     setEdit("");
     setSelected(null);
   }
   function navigate(name: string) {
+    if (name === "Today" && selectedDay) changeScheduleDay(today);
     setTab(name);
     setPanel("");
     setEdit("");
@@ -163,6 +287,15 @@ export function Platform({
     );
   }
   const wizard = group && admin && group.setup_step < 5;
+  const editingGroupDetails = !!wizard && editingSetupGroup === group?.id && group?.setup_step === 2;
+  const canCancelSetup = wizard && group.setup_step === 2 && !data?.patients.length &&
+    !data?.invitations.length && !data?.members.some((member) => member.user_id !== user);
+  function showCareGroupList() {
+    setEditingSetupGroup("");
+    history.pushState(null, "", careGroupsHash);
+    setPanel("Switch Care Group");
+    window.scrollTo(0, 0);
+  }
   return (
     <>
       <header className="app-header">
@@ -233,11 +366,7 @@ export function Platform({
         )}
         {!data ? (
           s.refreshFailed ? <p className="empty">{t("Your care group could not be loaded. Use Refresh to try again.")}</p> :
-          <div className="empty" aria-busy="true">
-            {t("Loading care group…")}
-            <span aria-hidden="true" className="loading-card" />
-            <span aria-hidden="true" className="loading-card" />
-          </div>
+          <p className="empty loading-status loading-status-centered care-group-loading" role="status"><LoadingCapsule />{t("Loading care group…")}</p>
         ) : (
           <>
             <div className="page-intro">
@@ -248,7 +377,7 @@ export function Platform({
                       ? "Your care groups"
                       : wizard
                         ? "Set up your care group"
-                        : tab))}
+                        : tab === "Today" && !isToday ? "Daily Schedule" : tab))}
                 </h1>
                 {group && (
                   <p>
@@ -268,28 +397,53 @@ export function Platform({
                 </button>
                 {panel === "Notifications" &&
                   (data.notifications.length ? (
-                    data.notifications.map((n) => (
-                      <p key={n.id}>
-                        {notificationText(n.message, !!n.dose_id, t)} ·{" "}
-                        {n.dose_id && n.patient_id && <button onClick={()=>{
-                          setPatient(n.patient_id!);setTab("Today");setPanel("");setSelected({ id: n.dose_id! });
-                        }}>{t("Open dose")}</button>}
-                        {n.is_read ? (
-                          t("Read")
-                        ) : (
-                          <button
-                            onClick={() => act("read", null, { notice: n.id })}
-                            disabled={!s.ready}
-                          >
-                            {t("Mark read")}
-                          </button>
-                        )}
-                      </p>
-                    ))
+                    <ul className="notification-list">
+                      {data.notifications.map((n) => (
+                        <li className="notification-row" key={n.id}>
+                          <p>{notificationText(n.message, !!n.dose_id, t)}</p>
+                          <div className="notification-actions">
+                            {n.dose_id && n.patient_id && (
+                              <button onClick={() => {
+                                setPatient(n.patient_id!);
+                                setTab("Today");
+                                changeScheduleDay(today);
+                                setPanel("");
+                                setSelected({ id: n.dose_id! });
+                              }}>{t("Open dose")}</button>
+                            )}
+                            {n.is_read ? (
+                              <span className="muted">{t("Read")}</span>
+                            ) : (
+                              <button onClick={() => act("read", null, { notice: n.id })} disabled={!s.ready}>
+                                {t("Mark read")}
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
                   ) : (
                     <p>{t("No notifications yet.")}</p>
                   ))}
-                {panel === "My Account" && <AccountDetails user={user} />}
+                {panel === "My Account" && (
+                  <>
+                    <AccountDetails user={user} avatarId={avatarId} onSaved={notifySuccess} />
+                    <section className="display-preferences" aria-labelledby="display-preferences-heading">
+                      <h2 id="display-preferences-heading">{t("Display preferences")}</h2>
+                      <label className="check">
+                        <input type="checkbox" checked={showInsights} aria-describedby="ai-insights-help"
+                          onChange={(event) => {
+                            const visible = event.target.checked;
+                            setShowInsights(visible);
+                            try { localStorage.setItem(insightsKey, visible ? "shown" : "hidden"); }
+                            catch { /* Use the preference for this visit. */ }
+                          }} />
+                        {t("Show AI report insights")}
+                      </label>
+                      <p id="ai-insights-help" className="muted">{t("Applies to dose details on this device.")}</p>
+                    </section>
+                  </>
+                )}
                 {panel === "Privacy and Security" && (
                   <p>
                     {t("Only authorized group members can see assigned patient records. Sign out when using a shared device. Ask your Care Admin to review access or add a correction to a record.")}
@@ -339,7 +493,9 @@ export function Platform({
                     key={g.id}
                     onClick={() => changeGroup(g.id)}
                   >
-                    {g.name} · {t(g.role === "admin" ? "Care Admin" : "Caregiver")}
+                    {g.role === "admin" && g.setup_step < 5
+                      ? t("Resume setup for {group}", { group: g.name })
+                      : `${g.name} · ${t(g.role === "admin" ? "Care Admin" : "Caregiver")}`}
                   </button>
                 ))}
                 <section className="manage-card" id="create-group">
@@ -358,31 +514,45 @@ export function Platform({
                 </section>
               </fieldset>
             ) : wizard ? (
-              <fieldset disabled={!s.ready} className="manage-card wizard">
-                <p>{t("Step")} {group.setup_step} {t("of 4")}</p>
-                <progress max={4} value={group.setup_step} aria-label={t("Care group setup progress")} />
-                <h2>
+              <section className="manage-card wizard">
+                <p>{t("Step")} {editingGroupDetails ? 1 : group.setup_step} {t("of 4")}</p>
+                {group.setup_step !== 3 && <progress max={4} value={editingGroupDetails ? 1 : group.setup_step} aria-label={t("Care group setup progress")} />}
+                {group.setup_step !== 3 && <h2>
                   {
                     t([
                       "",
                       "",
-                      "Who are you caring for?",
-                      "Add Medications",
+                      editingGroupDetails ? "Care group details" : "Who are you caring for?",
+                      "",
                       "Invite Caregivers (optional)",
                     ][group.setup_step])
                   }
-                </h2>
-                {group.setup_step === 2 && (
-                  <>
+                </h2>}
+                <fieldset disabled={!s.ready} className="manage-card">
+                {group.setup_step === 2 && (editingGroupDetails ? (
+                  <Form label="Save and continue to patient setup"
+                    back={{ label: "Cancel changes", action: () => setEditingSetupGroup("") }}
+                    submit={async (f) => {
+                      if (await act("settings", null, Object.fromEntries(f))) setEditingSetupGroup("");
+                    }}>
+                    <label>{t("Care group name")}<input name="name" defaultValue={group.name} required /></label>
+                    <p><strong>{t("Time zone")}</strong> · {timeZoneLabel(group.timezone, locale, data.now)}</p>
+                  </Form>
+                ) : <>
                     <p>{t("Create a profile for the person whose medications you’ll be managing.")}</p>
-                    <PatientForm act={act} done={setPatient} onboarding />
-                  </>
-                )}
+                    <PatientForm act={act} onboarding done={(id) => {
+                      setPatient(id);
+                      notifySuccess("Patient profile added.");
+                    }} />
+                  </>)}
                 {group.setup_step === 3 && patient && (
                   <>
                     {meds.filter(m => !m.stopped).map(m => <p key={m.id}>{m.name} &middot; {m.details.dosage}</p>)}
-                    <MedicationForm key={edit} zone={group.timezone} patient={patient.id} act={act}
-                      done={() => setEdit(String(Number(edit || 0) + 1))} />
+                    <MedicationForm key={edit + patient.id} zone={group.timezone} patient={patient} act={act} workspace={data}
+                      done={() => {
+                        notifySuccess("Medication added. Schedule saved.");
+                        setEdit(String(Number(edit || 0) + 1));
+                      }} />
                     {meds.some(m => !m.stopped) && <button className="secondary" disabled={!s.ready}
                       onClick={() => act("continue_medications")}>{t("Continue to invitations")}</button>}
                   </>
@@ -394,7 +564,30 @@ export function Platform({
                     {data.invitations.length > 0 && <button className="primary" disabled={!s.ready} onClick={() => act("finish")}>{t("Open Today")}</button>}
                   </>
                 )}
-              </fieldset>
+                </fieldset>
+                {group.setup_step === 2 && !editingGroupDetails && (
+                  <button type="button" className="secondary" disabled={s.busy}
+                    onClick={() => setEditingSetupGroup(group.id)}>{t("Back to care group details")}</button>
+                )}
+                <div className="setup-exit">
+                  <div className="confirm-actions setup-exit-actions">
+                    <button type="button" className="secondary" disabled={s.busy} onClick={showCareGroupList}>{t("Finish setup later")}</button>
+                    {canCancelSetup && (
+                      <fieldset disabled={!s.ready}>
+                        <ConfirmButton className="secondary destructive" label="Cancel setup"
+                          question={t("Cancel setup for {group}? The empty group will be removed from your list.", { group: group.name })}
+                          onConfirm={async () => {
+                            if (await act("cancel_setup")) {
+                              showCareGroupList();
+                              notifySuccess("Care group setup cancelled.");
+                            }
+                          }} />
+                      </fieldset>
+                    )}
+                  </div>
+                  <p className="muted">{t("Your saved progress will be here when you return.")}</p>
+                </div>
+              </section>
             ) : (
               <div className={tab === "Today" ? "workspace-content today-layout" : "workspace-content"}>
                 <aside className="patient-context" aria-label={t("Patient")}>
@@ -410,6 +603,7 @@ export function Platform({
                     value={patient?.id ?? ""}
                     onChange={(e) => {
                       setPatient(e.target.value);
+                      setPendingOnly(false);
                       setEdit("");
                       setSelected(null);
                     }}
@@ -423,40 +617,72 @@ export function Platform({
                     ))}
                   </select>
                 </label>
-                {tab === "Today" && patient && (
+                {tab === "Today" && scheduledDoses.length > 0 && (
                       <div className="patient-progress">
                         <p>
-                          <strong>{done} {t("of")} {today.length}</strong> {t("doses recorded as given")}
+                          <strong>{done} {t("of")} {scheduledDoses.length}</strong> {t("doses recorded as given")}
                         </p>
-                        <progress aria-label={t("Today's doses recorded as given")} max={today.length || 1} value={done} />
+                        <progress aria-label={t(isToday ? "Today's doses recorded as given" : "Selected day’s doses recorded as given")} max={scheduledDoses.length} value={done} />
                       </div>
                 )}
                 </aside>
                 {tab === "Today" && (
                   <section className="daily-schedule" aria-labelledby="schedule-heading">
                     <header className="section-intro">
-                    <time className="schedule-date" dateTime={localDay(data.now, group.timezone)}>
-                      <span>{new Date(data.now).toLocaleDateString(locale, { timeZone: group.timezone, month: "short" })}</span>
-                      <strong>{new Date(data.now).toLocaleDateString(locale, { timeZone: group.timezone, day: "numeric" })}</strong>
+                    <time className="schedule-date" dateTime={scheduleDay}>
+                      <span>{scheduleDate.toLocaleDateString(locale, { timeZone: "UTC", month: "short" })}</span>
+                      <strong>{scheduleDate.toLocaleDateString(locale, { timeZone: "UTC", day: "numeric" })}</strong>
                     </time>
                     <div>
                     <h2 id="schedule-heading">{t("Medication schedule")}</h2>
                     <p>
-                      {new Date(data.now).toLocaleDateString(locale, {
-                        timeZone: group.timezone,
+                      {scheduleDate.toLocaleDateString(locale, {
+                        timeZone: "UTC",
                         weekday: "long",
                       })}{" "}
                       · {timeZoneLabel(group.timezone, locale, data.now)}
                     </p>
                     </div>
                     </header>
-                    {today.length === 0 && (
-                      <p className="empty">{t("No doses scheduled today")}</p>
+                    <div className="schedule-date-navigation" role="group" aria-label={t("Browse schedule by date")}>
+                      <button type="button" className="square" aria-label={t("Previous day")}
+                        onClick={() => changeScheduleDay(offsetCalendarDay(scheduleDay, -1))}>
+                        <ChevronLeft size={20} aria-hidden="true" />
+                      </button>
+                      <input className="schedule-date-input" type="date" aria-label={t("Schedule date")}
+                        value={scheduleDay} max={lastAvailableDay}
+                        onChange={(event) => {
+                          if (event.currentTarget.value && event.currentTarget.validity.valid)
+                            changeScheduleDay(event.currentTarget.value);
+                        }} />
+                      <button type="button" className="square" aria-label={t("Next day")} disabled={scheduleDay >= lastAvailableDay}
+                        onClick={() => changeScheduleDay(offsetCalendarDay(scheduleDay, 1))}>
+                        <ChevronRight size={20} aria-hidden="true" />
+                      </button>
+                      {!isToday && <button type="button" className="secondary" onClick={() => changeScheduleDay(today)}>{t("Back to today")}</button>}
+                    </div>
+                    {showDoseFilter && (
+                      <div className="dose-filter" role="group" aria-label={t(isToday ? "Filter today’s doses" : "Filter doses for this date")}>
+                        <button type="button" className="secondary" aria-pressed={!pendingOnly} onClick={() => setPendingOnly(false)}>{t("All doses")}</button>
+                        <button type="button" className="secondary" aria-pressed={pendingOnly} onClick={() => setPendingOnly(true)}>{t("Pending doses")}</button>
+                      </div>
                     )}
-                    {today.length > 0 && <div className="schedule-columns" aria-hidden="true">
+                    {scheduledDoses.length === 0 ? (
+                      <div className="schedule-empty">
+                        <p>{t(patient ? (isToday ? "No doses scheduled today" : "No dose records for this date") : "No patients assigned")}</p>
+                        {patient && (
+                          <a className="secondary" href="#medications" onClick={() => navigate("Medications")}>
+                            <Pill size={18} aria-hidden="true" />{t("View medications")}
+                          </a>
+                        )}
+                      </div>
+                    ) : visibleDoses.length === 0 && (
+                      <p className="schedule-empty" role="status">{t(isToday ? "No pending doses today" : "No pending doses for this date")}</p>
+                    )}
+                    {visibleDoses.length > 0 && <div className="schedule-columns" aria-hidden="true">
                       <span>{t("Time")}</span><span>{t("Medication")}</span><span>{t("Status")}</span>
                     </div>}
-                    {today.map((d) => {
+                    {visibleDoses.map((d) => {
                       const m = meds.find((m) => m.id === d.medication_id)!;
                       const claimable = !d.owner_id && !d.outcome;
                       const canReview = d.owner_id === user && !d.outcome && !d.handoff_to &&
@@ -500,7 +726,7 @@ export function Platform({
                         </article>
                       );
                     })}
-                    {doses.some(
+                    {isToday && doses.some(
                       (d) =>
                         !d.cancelled && localDay(d.scheduled_at, group.timezone) <
                           localDay(data.now, group.timezone) &&
@@ -541,14 +767,18 @@ export function Platform({
                     {admin && edit && patient && !patient.archived && (
                       <>
                       <MedicationForm
-                        key={edit}
-                        patient={patient.id}
+                        key={edit + patient.id}
+                        patient={patient}
                         med={meds.find((m) => m.id === edit)}
                         zone={group.timezone}
                         act={act}
-                        done={() => setEdit("")}
+                        workspace={data}
+                        done={() => {
+                          notifySuccess(edit === "new" ? "Medication added. Schedule saved." : "Medication schedule updated.");
+                          setEdit("");
+                        }}
                       />
-                      <button type="button" onClick={() => setEdit("")}>{t("Cancel medication changes")}</button>
+                      <button type="button" className="secondary" onClick={() => setEdit("")}>{t("Cancel medication changes")}</button>
                       </>
                     )}
                     {!meds.length && <p>{t("No medication schedules.")}</p>}
@@ -564,27 +794,31 @@ export function Platform({
                             : frequencyLabel(m.details, t)}
                         </p>
                         <p>
-                          {m.details.times?.join(", ")} · {timeZoneLabel(group.timezone, locale, data.now)}
+                          {m.details.times?.map((time) => displayScheduleTime(time, locale)).join(", ")} · {timeZoneLabel(group.timezone, locale, data.now)}
                         </p>
                         <p>{m.details.instructions}</p>
-                        {admin && !patient?.archived && !m.stopped && (
-                          <>
-                            <button onClick={() => setEdit(m.id)}>
+                        {m.effective_on && m.effective_on > today && <p>{t("Scheduled update")} · {m.effective_on}</p>}
+                        {m.superseded_at && <p>{t(Date.parse(m.superseded_at) > Date.parse(data.now) ? "Original schedule until" : "Previous schedule ended")} · {new Date(m.superseded_at).toLocaleString(locale, { timeZone: group.timezone, hour12: true })}</p>}
+                        {admin && !patient?.archived && !m.stopped && !m.superseded_at &&
+                          (!m.effective_on || m.effective_on <= today) && (
+                          <div className="outlined-actions">
+                            <button className="secondary" onClick={() => setEdit(m.id)}>
                               {t("Edit schedule")}
                             </button>
-                            <button className="destructive"
-                              onClick={() => {
-                                if (
-                                  confirm(
-                                    t("Discontinue this schedule? Earlier records are preserved."),
-                                  )
-                                )
-                                  void act("stop", patient?.id, { id: m.id });
-                              }}
-                            >
-                              {t("Discontinue")}
-                            </button>
-                          </>
+                            <ConfirmButton className="secondary destructive" label="Discontinue"
+                              question={t("Discontinue this schedule? Earlier records are preserved.")}
+                              onConfirm={() => void act("stop", patient?.id, { id: m.id })} />
+                          </div>
+                        )}
+                        {!m.superseded_at && m.series_id && scheduleChanges.some((change) =>
+                          meds.some((version) => version.series_id === m.series_id && version.id === change.details.version_id),
+                        ) && (
+                          <details className="medication-version-history">
+                            <summary>{t("Schedule version history")}</summary>
+                            {scheduleChanges
+                              .filter((change) => meds.some((version) => version.series_id === m.series_id && version.id === change.details.version_id))
+                              .map((change) => <ScheduleChangeSummary key={change.id} change={change} data={data} locale={locale} zone={group.timezone} t={t} />)}
+                          </details>
                         )}
                       </article>
                     ))}
@@ -593,40 +827,28 @@ export function Platform({
                 {tab === "History" && (
                   <section className="manage-card">
                     <h2>{t("Patient activity")}</h2>
-                    {!data.events.some((e) =>
-                      doses.some((d) => d.id === e.dose_id),
-                    ) && <p>{t("No recorded activity.")}</p>}
-                    {data.events
-                      .filter((e) => doses.some((d) => d.id === e.dose_id))
-                      .map((e) => (
-                        <button
-                          className="history-entry"
-                          key={e.id}
-                          onClick={() => setSelected({ id: e.dose_id })}
-                        >
-                          <strong>
-                            {t(eventLabel[e.kind] ?? e.kind)} ·{" "}
-                            {
-                              meds.find(
-                                (m) =>
-                                  m.id ===
-                                  doses.find((d) => d.id === e.dose_id)
-                                    ?.medication_id,
-                              )?.name
-                            }
-                          </strong>
-                          <span>
-                            {
-                              data.members.find((m) => m.user_id === e.actor_id)
-                                ?.name
-                            }{" "}
-                            ·{" "}
-                            {new Date(e.occurred_at).toLocaleString(locale, {
-                              timeZone: group.timezone,
-                            })}
-                          </span>
-                        </button>
+                    <div className="history-filters" role="group" aria-label={t("History categories")}>
+                      {([
+                        ["all", "All activity"], ["dose", "Dose activity"],
+                        ["schedule", "Schedule changes"], ["handoff", "Handoffs"],
+                      ] as const).map(([value, label]) => (
+                        <button key={value} type="button" className={historyFilter === value ? "active" : ""}
+                          aria-pressed={historyFilter === value} onClick={() => setHistoryFilter(value)}>{t(label)}</button>
                       ))}
+                    </div>
+                    {!historyItems.length && <p>{t("No activity in this category yet.")}</p>}
+                    {historyItems.map((item) => item.type === "schedule" ? (
+                      <ScheduleChangeSummary key={`schedule-${item.change.id}`} change={item.change} data={data} locale={locale} zone={group.timezone} t={t} />
+                    ) : (
+                      <button className={`history-entry ${handoffKinds.has(item.event.kind) ? "handoff-history-entry" : "dose-history-entry"}`}
+                        key={`dose-${item.event.id}`} onClick={() => setSelected({ id: item.event.dose_id })}>
+                        <strong>{t(eventLabel[item.event.kind] ?? item.event.kind)} · {meds.find((m) => m.id === doses.find((d) => d.id === item.event.dose_id)?.medication_id)?.name}</strong>
+                        <span>{data.members.find((m) => m.user_id === item.event.actor_id)?.name ?? t("Caregiver")} · {new Date(item.event.occurred_at).toLocaleString(locale, { timeZone: group.timezone, hour12: true })}</span>
+                        <span className={`history-category ${handoffKinds.has(item.event.kind) ? "handoff-category" : "dose-category"}`}>
+                          {t(handoffKinds.has(item.event.kind) ? "Handoff" : item.event.kind === "schedule_cancelled" ? "Schedule change" : "Dose activity")}
+                        </span>
+                      </button>
+                    ))}
                   </section>
                 )}
                 {tab === "Family" && (
@@ -637,12 +859,16 @@ export function Platform({
                     patient={patient}
                     act={act}
                     select={setPatient}
+                    onSaved={notifySuccess}
                     ready={s.ready}
+                    section={familySection}
+                    setSection={setFamilySection}
                   />
                 )}
                 {chosen && patient && (
                   <PlatformDose
                     key={chosen.id}
+                    showInsights={showInsights}
                     review={selected?.review}
                     d={chosen}
                     med={meds.find((m) => m.id === chosen.medication_id)!}
@@ -661,8 +887,31 @@ export function Platform({
         )}
       </main>
       {group && !wizard && nav(true)}
+      <div ref={toastRef} className={success ? "success-toast" : "sr-only"}>
+        <p role="status" aria-atomic="true">
+          {success && <><CircleCheck size={20} aria-hidden="true" />{t(success.message)}</>}
+        </p>
+        {success && (
+          <button className="square" type="button" aria-label={t("Dismiss notification")} onClick={() => setSuccess(null)}>
+            <X size={18} aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </>
   );
+}
+
+function PatientAccessButton({ data, patient, caregiver, act }: {
+  data: Data;
+  patient: Patient;
+  caregiver: string;
+  act: Act;
+}) {
+  const { t } = useLanguage();
+  const assigned = data.assignments.some((a) => a.patient_id === patient.id && a.user_id === caregiver);
+  return <ConfirmButton label={assigned ? "Remove patient access" : "Assign to selected patient"}
+    question={assigned ? t("Remove access to this patient?") : undefined}
+    onConfirm={() => void act(assigned ? "unassign" : "assign", patient.id, { target: caregiver })} />;
 }
 
 function FamilyPanel({
@@ -672,7 +921,10 @@ function FamilyPanel({
   patient,
   act,
   select,
+  onSaved,
   ready,
+  section,
+  setSection,
 }: {
   user: string;
   data: Data;
@@ -680,16 +932,72 @@ function FamilyPanel({
   patient?: Patient;
   act: Act;
   select: (id: string) => void;
+  onSaved: (message: string) => void;
   ready: boolean;
+  section: FamilyTab;
+  setSection: (section: FamilyTab) => void;
 }) {
   const { t } = useLanguage();
   const [editing, setEditing] = useState("");
   const [editingRelationship, setEditingRelationship] = useState(false);
   const relationship = data.assignments.find(a => a.patient_id === patient?.id && a.user_id === user)?.relationship;
   const admin = group.role === "admin";
+  const id = useId();
+  const [layout, setLayout] = useState<"all" | "tabs">(() => {
+    try { return localStorage.getItem(familyLayoutKey) === "tabs" ? "tabs" : "all"; }
+    catch { return "all"; }
+  });
+  const visibleTabs = admin ? familyTabs : familyTabs.slice(0, 2);
+  const selectedTab = visibleTabs.includes(section) ? section : "Overview";
+  const tabbed = layout === "tabs";
+  function changeLayout(next: typeof layout) {
+    setLayout(next);
+    try { localStorage.setItem(familyLayoutKey, next); } catch { /* This visit still uses the selected view. */ }
+  }
+  function panelProps(name: FamilyTab) {
+    if (!tabbed) return {};
+    return {
+      id: `${id}-panel-${name}`,
+      role: "tabpanel",
+      "aria-labelledby": `${id}-tab-${name}`,
+      hidden: name !== selectedTab,
+      tabIndex: 0,
+    };
+  }
   return (
-    <fieldset disabled={!ready} className="manage-grid">
-      <section className="manage-card">
+    <>
+    <div className="family-layout-control" role="group" aria-label={t("Family layout")}>
+      <span>{t("View")}</span>
+      <button type="button" className="secondary" aria-pressed={!tabbed} onClick={() => changeLayout("all")}>{t("All sections")}</button>
+      <button type="button" className="secondary" aria-pressed={tabbed} onClick={() => changeLayout("tabs")}>{t("Tabbed view")}</button>
+    </div>
+    {tabbed && (
+      <div className="family-tabs" role="tablist" aria-label={t("Family sections")}>
+        {visibleTabs.map((name, index) => (
+          <button key={name} id={`${id}-tab-${name}`} type="button" role="tab"
+            tabIndex={name === selectedTab ? 0 : -1}
+            aria-selected={name === selectedTab} aria-controls={`${id}-panel-${name}`}
+            onClick={() => setSection(name)}
+            onKeyDown={(event) => {
+              const last = visibleTabs.length - 1;
+              let next: number;
+              switch (event.key) {
+                case "ArrowLeft": next = index === 0 ? last : index - 1; break;
+                case "ArrowRight": next = index === last ? 0 : index + 1; break;
+                case "Home": next = 0; break;
+                case "End": next = last; break;
+                default: return;
+              }
+              event.preventDefault();
+              const nextTab = visibleTabs[next];
+              setSection(nextTab);
+              document.getElementById(`${id}-tab-${nextTab}`)?.focus();
+            }}>{t(name)}</button>
+        ))}
+      </div>
+    )}
+    <fieldset disabled={!ready} className={tabbed ? "manage-grid family-tab-panels" : "manage-grid"}>
+      <section className="manage-card" {...panelProps("Overview")}>
         <h2>{t("Patient profile")}</h2>
         {patient && (
           <>
@@ -698,38 +1006,45 @@ function FamilyPanel({
               patient.details[key] && <p key={key}><strong>{t(label)}</strong> · {patient.details[key]}</p>
             )}
             {relationship && <p><strong>{t("Your relationship")}</strong> · {t(relationship)}</p>}
-            {editingRelationship ? (
+            {editingRelationship && (
               <Form label="Save relationship" submit={async f => {
-                if (await act("patient_relationship", patient.id, {relationship: f.get("relationship")})) setEditingRelationship(false);
+                if (await act("patient_relationship", patient.id, {relationship: f.get("relationship")})) {
+                  setEditingRelationship(false);
+                  onSaved("Relationship updated.");
+                }
               }}>
                 <RelationshipSelect value={relationship} />
               </Form>
-            ) : <button onClick={() => setEditingRelationship(true)}>{t("Edit your relationship")}</button>}
+            )}
           </>
         )}
-        {admin && (
-          <>
-            {!editing && <button onClick={() => setEditing("new")}>{t("Add patient")}</button>}
-            {patient && (
-              <>
-                {!editing && <button onClick={() => setEditing("edit")}>{t("Edit profile")}</button>}
-                {!patient.archived && (
-                  <button
-                    onClick={() => {
-                      if (
-                        confirm(
-                            t("Archive this patient and stop future scheduling?"),
-                        )
-                      )
-                        void act("archive", patient.id);
-                    }}
-                  >
-                    {t("Archive patient")}
-                  </button>
-                )}
-              </>
+        {((patient && !editingRelationship) || (admin && (!editing || (patient && !patient.archived)))) && (
+          <div className="patient-actions">
+            {patient && !editingRelationship && (
+              <button onClick={() => setEditingRelationship(true)}>
+                <Pencil size={18} aria-hidden="true" />{t("Edit your relationship")}
+              </button>
             )}
-            {editing && (
+            {admin && !editing && (
+              <button onClick={() => setEditing("new")}>
+                <UserRoundPlus size={18} aria-hidden="true" />{t("Add patient")}
+              </button>
+            )}
+            {admin && patient && !editing && (
+              <button onClick={() => setEditing("edit")}>
+                <Pencil size={18} aria-hidden="true" />{t("Edit profile")}
+              </button>
+            )}
+            {admin && patient && !patient.archived && (
+              <ConfirmButton className="" label="Archive patient"
+                question={t("Archive this patient and stop future scheduling?")}
+                onConfirm={() => void act("archive", patient.id)}>
+                <Archive size={18} aria-hidden="true" />{t("Archive patient")}
+              </ConfirmButton>
+            )}
+          </div>
+        )}
+        {admin && editing && (
               <>
               <PatientForm
                 key={editing}
@@ -739,15 +1054,14 @@ function FamilyPanel({
                 done={(id) => {
                   select(id);
                   setEditing("");
+                  onSaved(editing === "edit" ? "Patient profile updated." : "Patient profile added.");
                 }}
               />
-              <button type="button" onClick={() => setEditing("")}>{t("Cancel patient changes")}</button>
+              <button type="button" className="secondary" onClick={() => setEditing("")}>{t("Cancel patient changes")}</button>
               </>
-            )}
-          </>
         )}
       </section>
-      <section className="manage-card">
+      <section className="manage-card" {...panelProps("Caregivers")}>
         <h2>{t("Caregivers")}</h2>
         {data.members
           .filter((m) => m.active)
@@ -756,66 +1070,32 @@ function FamilyPanel({
               <h3>{m.name}</h3>
               <p>{m.role === "admin" ? t("Care Admin") : t("Caregiver")}</p>
               {admin && m.role === "caregiver" && (
-                <>
+                <div className="outlined-actions">
                   {patient && (
-                    <button
-                      onClick={() => {
-                        const assigned = data.assignments.some(
-                          (a) =>
-                            a.patient_id === patient.id &&
-                            a.user_id === m.user_id,
-                        );
-                        if (
-                          !assigned ||
-                          confirm(t("Remove access to this patient?"))
-                        )
-                          void act(
-                            assigned ? "unassign" : "assign",
-                            patient.id,
-                            { target: m.user_id },
-                          );
-                      }}
-                    >
-                      {data.assignments.some(
-                        (a) =>
-                          a.patient_id === patient.id &&
-                          a.user_id === m.user_id,
-                      )
-                        ? t("Remove patient access")
-                        : t("Assign to selected patient")}
-                    </button>
+                    <PatientAccessButton data={data} patient={patient} caregiver={m.user_id} act={act} />
                   )}
                   {["transfer", "remove"].map((op) => (
-                    <button
+                    <ConfirmButton
                       key={op}
-                      onClick={() => {
-                        if (
-                          confirm(
-                            op === "transfer"
-                              ? t("Transfer administrative ownership to {name}?", { name: m.name })
-                              : t("Remove {name} from this group?", { name: m.name }),
-                          )
-                        )
-                          void act(op, null, { target: m.user_id });
-                      }}
-                    >
-                      {op === "transfer"
-                        ? t("Transfer ownership")
-                        : t("Remove from group")}
-                    </button>
+                      label={op === "transfer" ? "Transfer ownership" : "Remove from group"}
+                      question={op === "transfer"
+                        ? t("Transfer administrative ownership to {name}?", { name: m.name })
+                        : t("Remove {name} from this group?", { name: m.name })}
+                      onConfirm={() => void act(op, null, { target: m.user_id })}
+                    />
                   ))}
-                </>
+                </div>
               )}
             </article>
           ))}
       </section>
       {admin && (
         <>
-          <section className="manage-card">
+          <section className="manage-card" {...panelProps("Invitations")}>
             <h2>{t("Invitations")}</h2>
             <Invite act={act} group={group} data={data} />
           </section>
-          <section className="manage-card">
+          <section className="manage-card" {...panelProps("Requests")}>
             <h2>{t("Membership requests")}</h2>
             {!data.requests.some(
               (r) => r.household_id === group.id && r.state === "pending",
@@ -827,22 +1107,22 @@ function FamilyPanel({
               .map((r) => (
                 <article key={r.id}>
                   <strong>{r.name}</strong>
+                  <div className="outlined-actions">
                   {["approve", "decline"].map((op) => (
-                    <button
+                    <ConfirmButton
                       key={op}
-                      onClick={() => {
-                        if (confirm(t(op === "approve" ? "Approve this membership request?" : "Decline this membership request?")))
-                          void act(op, null, { id: r.id });
-                      }}
-                    >
-                      {op === "approve" ? t("Approve") : t("Decline")}
-                    </button>
+                      label={op === "approve" ? "Approve" : "Decline"}
+                      question={t(op === "approve" ? "Approve this membership request?" : "Decline this membership request?")}
+                      onConfirm={() => void act(op, null, { id: r.id })}
+                    />
                   ))}
+                  </div>
                 </article>
               ))}
           </section>
         </>
       )}
     </fieldset>
+    </>
   );
 }

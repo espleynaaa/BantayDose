@@ -5,12 +5,20 @@ import Image from "next/image";
 import { useEffect, useState, type FormEvent } from "react";
 import { Form } from "./care-forms";
 import { Brand } from "./sign-in";
-import { AvatarPicker } from "./account-avatar";
+import { AvatarPicker, avatarSource } from "./account-avatar";
+import { LoadingCapsule } from "./loading-capsule";
 import { createClient } from "@/utils/supabase/client";
-export function AccountDetails({ user }: { user: string }) {
+export function AccountDetails({ user, avatarId, onSaved }: {
+  user: string;
+  avatarId: unknown;
+  onSaved: (message: string) => void;
+}) {
   const { t } = useLanguage();
   const [profile, setProfile] = useState<{ name: string; email: string }>(),
     [message, setMessage] = useState("");
+  const currentAvatar = typeof avatarId === "string" && avatarSource(avatarId) ? avatarId : "";
+  const [avatarDraft, setAvatarDraft] = useState<string>();
+  const selectedAvatar = avatarDraft ?? currentAvatar;
   useEffect(() => {
     let active = true;
     const c = createClient();
@@ -42,7 +50,7 @@ export function AccountDetails({ user }: { user: string }) {
               full_name_input: f.get("name"),
             });
             if (error) throw Error(error.message);
-            setMessage("Your name was updated.");
+            onSaved("Your name was updated.");
           }}
         >
           <p>{profile.email}</p>
@@ -57,6 +65,20 @@ export function AccountDetails({ user }: { user: string }) {
           </label>
         </Form>
       )}
+      <Form label={currentAvatar && !selectedAvatar ? "Remove avatar" : "Save avatar"} disabled={selectedAvatar === currentAvatar}
+        submit={async () => {
+          const { error } = await createClient().auth.updateUser({
+            data: { avatar_id: selectedAvatar || null },
+          });
+          if (error) throw new Error("Could not save your avatar. Try again.");
+          setAvatarDraft(undefined);
+          onSaved(selectedAvatar ? "Avatar saved." : "Avatar removed.");
+        }}>
+        <AvatarPicker selection={{
+          value: selectedAvatar,
+          change: setAvatarDraft,
+        }} />
+      </Form>
       <p role="status">{t(message)}</p>
     </>
   );
@@ -166,6 +188,7 @@ export function AccountLogin() {
               </>
             )}
             <button className="primary" disabled={busy}>
+              {busy && <LoadingCapsule />}
               {busy ? t(register ? "Creating account…" : "Signing in…") : register ? t("Register") : t("Sign in")}
             </button>
           </form>

@@ -11,8 +11,11 @@ export type Patient = {
 export type Medication = {
   id: string;
   patient_id: string;
+  series_id?: string;
   name: string;
   stopped: boolean;
+  effective_on?: string | null;
+  superseded_at?: string | null;
   details: Partial<
     Record<
       | "strength"
@@ -46,6 +49,26 @@ export type DoseRow = {
   cancelled: boolean;
   created_at?: string | null;
 };
+export type ScheduleChange = {
+  id: number;
+  household_id: string;
+  actor: string | null;
+  action: string;
+  subject: string;
+  created_at: string;
+  details: {
+    patient_id: string;
+    version_id: string;
+    previous_version_id: string | null;
+    medication_name: string;
+    previous: { name: string; details: Record<string, unknown>; stopped?: boolean };
+    updated: { name: string; details: Record<string, unknown>; stopped?: boolean };
+    effective_on: string;
+    modified_at: string;
+    actor_id: string | null;
+    reason: string | null;
+  };
+};
 export type Group = {
   id: string;
   name: string;
@@ -68,6 +91,7 @@ export type Data = {
     created_at?: string;
     details: Fields;
   }[];
+  schedule_changes: ScheduleChange[];
   assignments: {
     user_id: string;
     patient_id: string;
@@ -162,6 +186,7 @@ export function usePlatform(user: string) {
           .from("care_profiles")
           .select("last_group")
           .eq("user_id", user)
+          .abortSignal(AbortSignal.timeout(3000))
           .maybeSingle();
         if (ticket !== seq.current) return;
         const last =
@@ -254,9 +279,10 @@ export function usePlatform(user: string) {
     setError("");
     let result = null;
     try {
-      const r = await client
-        .rpc("care_action", { op, g: group, p, x })
-        .abortSignal(AbortSignal.timeout(15000));
+      const request = op === "cancel_setup"
+        ? client.rpc("cancel_empty_care_group_setup", { g: group })
+        : client.rpc("care_action", { op, g: group, p, x });
+      const r = await request.abortSignal(AbortSignal.timeout(15000));
       if (r.error) throw Error(r.error.message);
       if (r.data?.error) throw Error(r.data.error);
       result = r.data ?? {};
@@ -299,6 +325,11 @@ export const localDay = (value: string, zone: string) =>
     month: "2-digit",
     day: "2-digit",
   }).format(new Date(value));
+export function offsetCalendarDay(day: string, offset: number) {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
 export function timeZoneLabel(zone: string, locale: string, value: string) {
   if (zone === "Asia/Manila") return locale === "fil-PH" ? "Oras sa Maynila" : "Manila time";
   const parts = new Intl.DateTimeFormat(locale, { timeZone: zone, timeZoneName: "longGeneric" })
@@ -310,4 +341,11 @@ export const displayTime = (value: string, zone: string, locale = "en-PH") =>
     timeZone: zone,
     hour: "numeric",
     minute: "2-digit",
+    hour12: true,
   }).format(new Date(value));
+
+export function displayScheduleTime(value: string, locale: string) {
+  if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value)) return value;
+  // A recurring schedule stores a local wall-clock time, not a UTC instant.
+  return displayTime(`2000-01-01T${value}:00Z`, "UTC", locale);
+}

@@ -26,6 +26,7 @@ import {
 } from "../lib/platform";
 import { Form } from "./care-forms";
 import { PatientPortrait } from "./patient-portrait";
+import { LoadingCapsule } from "./loading-capsule";
 type PredictionFeatures = {
   scheduled_hour: number;
   day_of_week: number;
@@ -201,6 +202,7 @@ export function PlatformDose({
   user,
   act,
   ready,
+  showInsights,
   review,
   close,
 }: {
@@ -212,6 +214,7 @@ export function PlatformDose({
   user: string;
   act: Act;
   ready: boolean;
+  showInsights: boolean;
   review?: boolean;
   close: () => void;
 }) {
@@ -242,7 +245,7 @@ export function PlatformDose({
         )),
   );
   const [error, setError] = useState("");
-  const features = predictionFeatures(d, data);
+  const features = showInsights ? predictionFeatures(d, data) : null;
   const featurePayload: PredictionFeatures = features ?? {
     scheduled_hour: 12,
     day_of_week: 0,
@@ -254,42 +257,36 @@ export function PlatformDose({
   const featureKey = JSON.stringify(featurePayload);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !showInsights) return;
 
-    let active = true;
-    const startTimer = window.setTimeout(() => {
-      if (!active) return;
+    const controller = new AbortController();
+    const startTimer = window.setTimeout(async () => {
       setPredicting(true);
       setPredictionError("");
       setPrediction(null);
-    }, 0);
-
-    fetch("/api/ml/predict", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: featureKey,
-    })
-      .then(async (response) => {
+      try {
+        const response = await fetch("/api/ml/predict", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: featureKey,
+          signal: controller.signal,
+        });
         const result = await response.json();
         if (!response.ok) throw new Error("Prediction service is unavailable.");
-        if (!active) return;
-        setPrediction(result);
-      })
-      .catch(() => {
-        if (!active) return;
-        setPredictionError(
-          "Estimate unavailable. Check service configuration and try again.",
-        );
-      })
-      .finally(() => {
-        if (active) setPredicting(false);
-      });
+        if (!controller.signal.aborted) setPrediction(result);
+      } catch {
+        if (!controller.signal.aborted)
+          setPredictionError("Estimate unavailable. Check service configuration and try again.");
+      } finally {
+        if (!controller.signal.aborted) setPredicting(false);
+      }
+    }, 0);
 
     return () => {
-      active = false;
+      controller.abort();
       window.clearTimeout(startTimer);
     };
-  }, [d.id, ready, featureKey]);
+  }, [d.id, ready, featureKey, showInsights]);
 
   async function submit(op: string, x: Record<string, unknown> = {}) {
     const r = await act(op, patient.id, { id: d.id, ...x });
@@ -304,19 +301,19 @@ export function PlatformDose({
   return (
     <dialog
       ref={ref}
-      className="dose-dialog"
+      className="dose-dialog dose-details-dialog"
       aria-labelledby="dose-heading"
       onCancel={close}
     >
-      <div className="dialog-body">
-        <div className="dialog-heading">
-          <h2 id="dose-heading">
-            {mode === "given" ? t("Check before recording") : t("Dose details")}
-          </h2>
-          <button aria-label={t("Close")} className="square" onClick={close}>
-            <X />
-          </button>
-        </div>
+      <header className="dialog-heading">
+        <h2 id="dose-heading">
+          {mode === "given" ? t("Check before recording") : t("Dose details")}
+        </h2>
+        <button aria-label={t("Close")} className="square" onClick={close}>
+          <X aria-hidden="true" />
+        </button>
+      </header>
+      <div className="dialog-body" tabIndex={0}>
         <dl className="dose-facts">
           <dt>{t("Patient")}</dt><dd className="review-patient"><PatientPortrait patient={patient} />{patient.name}</dd>
           <dt>{t("Medication")}</dt><dd>{med.name} {med.details.strength}</dd>
@@ -341,6 +338,7 @@ export function PlatformDose({
             {t("Administered")}{" "}
             {new Date(d.administered_at).toLocaleString(locale, {
               timeZone: group.timezone,
+              hour12: true,
             })}{" "}
             · {timeZoneLabel(group.timezone, locale, d.administered_at)}
           </p>
@@ -352,7 +350,7 @@ export function PlatformDose({
           </p>
         )}
         {d.notes && <p>{d.notes}</p>}
-        <section className="prediction-box" aria-live="polite">
+        {showInsights && <section className="prediction-box" aria-live="polite">
           <div className="prediction-heading">
             <Activity size={18} aria-hidden="true" />
             <h3>{t("AI report insight")}</h3>
@@ -362,8 +360,8 @@ export function PlatformDose({
           </div>
 
           {predicting && (
-            <div className="prediction-loading" role="status">
-              <span className="prediction-spinner" aria-hidden="true" />
+            <div className="loading-status" role="status">
+              <LoadingCapsule />
               <div>
                 <strong>{t("Analyzing report")}</strong>
                 <p>
@@ -433,7 +431,7 @@ export function PlatformDose({
               "Experimental aid based on synthetic training data. Not a medical decision.",
             )}
           </p>
-        </section>
+        </section>}
         <fieldset disabled={!ready} className="action-stack">
           {!d.owner_id && open && (
             <button className="primary" onClick={() => submit("claim")}>

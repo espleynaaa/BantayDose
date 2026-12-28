@@ -3,9 +3,11 @@ import { useLanguage } from "./language";
 
 
 import { useEffect, useRef, useState } from "react";
-import { LoaderCircle, Plus, Search, X } from "lucide-react";
+import { Plus, Search, X } from "lucide-react";
+import { LoadingCapsule } from "./loading-capsule";
+import { doseUnits, formatDose, quantityValue, readSavedDose, unitsForForm, type DoseUnit } from "../lib/dose-units";
 import type { GamotProduct } from "../lib/gamot-catalog";
-import { type Act, type Medication, localDay } from "../lib/platform";
+import { type Act, type Data, type DoseRow, type Medication, type Patient, displayScheduleTime, displayTime, localDay, offsetCalendarDay, timeZoneLabel } from "../lib/platform";
 import { Form } from "./care-forms";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -39,14 +41,18 @@ export function MedicationForm({
   act,
   done,
   zone,
+  workspace,
 }: {
-  patient: string;
+  patient: Patient;
   med?: Medication;
   act: Act;
   done: () => void;
   zone: string;
+  workspace: Pick<Data, "now" | "doses" | "members">;
 }) {
-  const { t } = useLanguage();
+  const { t, locale } = useLanguage();
+  const [step, setStep] = useState<"medication" | "schedule" | "review">("medication");
+  const stepHeading = useRef<HTMLHeadingElement>(null);
   const [manual, setManual] = useState(!!med && !med.details.gamot_catalog_id);
   const [query, setQuery] = useState("");
   const [searchResult, setSearchResult] = useState<Lookup>();
@@ -73,6 +79,35 @@ export function MedicationForm({
   );
   const [ongoing, setOngoing] = useState(!med?.details.end);
   const [end, setEnd] = useState(med?.details.end ?? "");
+  const savedDose = med?.details.dosage ?? "";
+  const [parsedDose] = useState(() => readSavedDose(savedDose, unitsForForm(drug.form)));
+  const [quantity, setQuantity] = useState(parsedDose?.quantity ?? "");
+  const [unitChoice, setUnitChoice] = useState(parsedDose?.unit ?? "");
+  const [replaceSavedDose, setReplaceSavedDose] = useState(false);
+  const [selectedDays, setSelectedDays] = useState(med?.details.weekdays ?? []);
+  const [interval, setIntervalValue] = useState(String(med?.details.interval || 1));
+  const [review, setReview] = useState<ReturnType<typeof scheduleFields>>();
+  const today = localDay(workspace.now, zone);
+  const tomorrow = offsetCalendarDay(today, 1);
+  const [effectiveChoice, setEffectiveChoice] = useState("tomorrow");
+  const [customEffective, setCustomEffective] = useState("");
+  const [reason, setReason] = useState("");
+  const [revision, setRevision] = useState<{ day: string; affected: DoseRow[]; kept: DoseRow[] }>();
+  const effectiveDay = effectiveChoice === "today" ? today : effectiveChoice === "custom" ? customEffective : tomorrow;
+  const startLocked = Boolean(med?.details.start && med.details.start <= today);
+  const affectedClaims = revision?.affected.filter((d) => d.owner_id || d.handoff_to) ?? [];
+  const pendingHandoffs = affectedClaims.some((d) => d.handoff_to);
+  const needsReview = revision?.day === today || affectedClaims.length > 0;
+  const editingReview = !!med && step === "review";
+  const formatDay = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString(locale, { timeZone: "UTC", dateStyle: "medium" });
+  const allowedUnits = unitsForForm(drug.form);
+  const selectedUnit = allowedUnits.find((unit) => unit === unitChoice) ??
+    (allowedUnits.length === 1 ? allowedUnits[0] : "");
+  const drugChanged = !!med &&
+    (drug.name !== med.name || drug.form !== med.details.form || drug.strength !== med.details.strength);
+  const keepSavedDose = !!savedDose && !parsedDose && !drugChanged && !replaceSavedDose;
+  const requiresVerification = !med || !!drug.catalogId || drugChanged;
+  const medicationReady = Boolean((manual || drug.catalogId) && (!requiresVerification || verified));
   const term = query.trim();
   const searching =
     !manual && !drug.catalogId && term.length >= 3 && searchResult?.term !== term;
@@ -111,43 +146,119 @@ export function MedicationForm({
       form: useManual ? drug.form : "",
     });
     setVerified(false);
+    setUnitChoice("");
   }
-
+  function goTo(next: typeof step) {
+    setStep(next);
+    requestAnimationFrame(() => stepHeading.current?.focus());
+  }
+  function scheduleFields(form: FormData) {
+    const schedule = times.map((time) => time.value);
+    if (new Set(schedule).size !== schedule.length)
+      throw new Error("Choose a different time for each administration.");
+    if (frequency === "weekdays" && !selectedDays.length)
+      throw new Error("Choose at least one weekday.");
+    let prescribedDose = savedDose;
+    if (!keepSavedDose) {
+      const value = quantityValue(quantity);
+      if (!Number.isFinite(value) || value <= 0)
+        throw new Error("Enter a prescribed quantity greater than zero. Use a number or fraction.");
+      if (!selectedUnit || !allowedUnits.includes(selectedUnit))
+        throw new Error("Choose a unit that matches the pharmaceutical form.");
+      prescribedDose = formatDose(quantity, selectedUnit);
+    }
+    return {
+      id: med?.id,
+      name: drug.name,
+      strength: drug.strength,
+      form: drug.form,
+      dosage: prescribedDose,
+      frequency,
+      interval: frequency === "interval" ? Number(interval) : 1,
+      weekdays: frequency === "weekdays" ? selectedDays : [],
+      times: schedule.sort(),
+      start,
+      end: ongoing ? "" : end,
+      instructions: String(form.get("instructions") ?? "").trim(),
+      remind: form.get("remind") === "yes" ? "yes" : "no",
+      ...(drug.catalogId
+        ? { gamot_catalog_id: drug.catalogId, gamot_verified: verified ? "yes" : "no" }
+        : med?.details.rxcui && drug.name === med.name &&
+            drug.strength === med.details.strength && drug.form === med.details.form
+          ? { rxcui: med.details.rxcui, rx_verified: "yes" }
+          : {}),
+    };
+  }
+  const steps = [
+    ["medication", "Medication"],
+    ["schedule", "Schedule"],
+    ["review", "Review"],
+  ] as const;
+  const stepIndex = steps.findIndex(([key]) => key === step);
   return (
     <Form
-      label="Save medication schedule"
-      disabled={!manual && (!drug.catalogId || !verified)}
+      label={med ? editingReview ? "Confirm schedule update" : "Review changes" : step === "medication" ? "Continue to schedule" : step === "schedule" ? "Review medication and schedule" : "Confirm and save medication"}
+      disabled={!medicationReady}
+      back={editingReview ? { label: "Back to schedule edits", action: () => goTo("medication") } : !med && step !== "medication" ? {
+        label: step === "schedule" ? "Back to medication details" : "Back to schedule",
+        action: () => goTo(step === "schedule" ? "medication" : "schedule"),
+      } : undefined}
       submit={async (form) => {
-        const schedule = times.map((t) => t.value);
-        if (new Set(schedule).size !== schedule.length)
-          throw new Error("Choose a different time for each administration.");
-        const selectedDays = form.getAll("weekday").map(Number);
-        if (frequency === "weekdays" && !selectedDays.length)
-          throw new Error("Choose at least one weekday.");
-        const fields = {
-          id: med?.id,
-          name: drug.name,
-          strength: drug.strength,
-          form: drug.form,
-          dosage: form.get("dosage"),
-          frequency,
-          interval: frequency === "interval" ? Number(form.get("interval")) : 1,
-          weekdays: frequency === "weekdays" ? selectedDays : [],
-          times: schedule.sort(),
-          start,
-          end: ongoing ? "" : end,
-          instructions: form.get("instructions"),
-          remind: form.get("remind") ?? "no",
-          ...(drug.catalogId
-            ? { gamot_catalog_id: drug.catalogId, gamot_verified: verified ? "yes" : "no" }
-            : med?.details.rxcui && drug.name === med.name &&
-                drug.strength === med.details.strength && drug.form === med.details.form
-              ? { rxcui: med.details.rxcui, rx_verified: "yes" }
-              : {}),
-        };
-        if (await act("medication", patient, fields)) done();
+        if (med && !editingReview) {
+          if (!reason.trim() || !effectiveDay || effectiveDay < today)
+            throw new Error("Choose an effective date and enter a reason for the schedule change.");
+          const fields = scheduleFields(form);
+          if (fields.end && fields.end < offsetCalendarDay(effectiveDay, -1))
+            throw new Error("The end date cannot be earlier than the day before the change.");
+          const records = workspace.doses.filter((d) => d.medication_id === med.id && !d.cancelled);
+          const affected = records.filter((d) => !d.outcome && Date.parse(d.scheduled_at) > Date.parse(workspace.now) &&
+            localDay(d.scheduled_at, zone) >= effectiveDay);
+          const affectedIds = new Set(affected.map((d) => d.id));
+          const kept = records.filter((d) => !affectedIds.has(d.id)).slice(-4);
+          setRevision({ day: effectiveDay, affected, kept });
+          setReview(fields);
+          goTo("review");
+          return;
+        }
+        if (editingReview && review && revision) {
+          if (revision.day < today || revision.day !== effectiveDay)
+            throw new Error("The day changed. Go back and review the effective date again.");
+          const reviewedClaims = affectedClaims.map((d) => [d.id, d.owner_id, d.handoff_to])
+            .sort((a, b) => a[0]! < b[0]! ? -1 : 1);
+          if (await act("medication", patient.id, {
+            ...review, effective_on: revision.day, change_reason: reason.trim(),
+            reviewed_claims: reviewedClaims, review_confirmed: form.get("review_confirmed"),
+            cancel_handoffs: form.get("cancel_handoffs"),
+          })) done();
+          return;
+        }
+        if (!med && step === "medication") {
+          if (medicationReady) goTo("schedule");
+          return;
+        }
+        if (!med && step === "schedule") {
+          setReview(scheduleFields(form));
+          goTo("review");
+          return;
+        }
+        if (medicationReady && review && await act("medication", patient.id, review)) done();
       }}
     >
+      {!med && (
+        <>
+          <h2>{t("Add medication")}</h2>
+          <ol className="med-stepper" aria-label={t("Medication setup progress")}>
+            {steps.map(([key, label], index) => (
+              <li key={key} aria-current={step === key ? "step" : undefined}>
+                <span>{index + 1}</span> {t(label)}
+              </li>
+            ))}
+          </ol>
+          <h3 className="sr-only" ref={stepHeading} tabIndex={-1}>{t(steps[stepIndex][1])}</h3>
+        </>
+      )}
+      <fieldset className="med-step" hidden={med ? editingReview : step !== "medication"} disabled={med ? editingReview : step !== "medication"} aria-label={t("Medication details")}>
+      <p><strong>{t("Patient")}</strong> · {patient.name}</p>
       <p>{t("Follow the patient’s existing prescription.")}</p>
       {!manual && !drug.catalogId && (
         <div className="drug-search">
@@ -168,8 +279,8 @@ export function MedicationForm({
             {t("Search the PhilHealth GAMOT catalog by generic name.")}
           </p>
           {searching && (
-            <p role="status">
-              <LoaderCircle size={16} aria-hidden="true" />{" "}
+            <p className="loading-status" role="status">
+              <LoadingCapsule />
               {t("Searching PhilHealth GAMOT")}
             </p>
           )}
@@ -201,6 +312,7 @@ export function MedicationForm({
                         onClick={() => {
                           setDrug(item);
                           setVerified(false);
+                          setUnitChoice("");
                         }}
                       >
                         {item.label}
@@ -229,7 +341,7 @@ export function MedicationForm({
       )}
       {(manual || drug.catalogId) && (
         <fieldset className="med-options">
-          <legend>{t("Medication details")}</legend>
+          {med && <legend>{t("Medication details")}</legend>}
           {(["name", "strength", "form"] as const).map((key) => (
             <label key={key}>
               {
@@ -249,11 +361,12 @@ export function MedicationForm({
                 onChange={(e) => {
                   setDrug({ ...drug, [key]: e.target.value });
                   setVerified(false);
+                  if (key === "form") setUnitChoice("");
                 }}
               />
             </label>
           ))}
-          {drug.catalogId && (
+          {requiresVerification && (
             <label className="check">
               <input
                 type="checkbox"
@@ -282,16 +395,38 @@ export function MedicationForm({
           )}
         </fieldset>
       )}
-      <label>
-        {t("Prescribed dose per administration")}
-        <input
-          name="dosage"
-          placeholder={t("e.g., 1 tablet (as prescribed)")}
-          required
-          defaultValue={med?.details.dosage}
-          maxLength={250}
-        />
-      </label>
+      </fieldset>
+      <fieldset className="med-step" hidden={med ? editingReview : step !== "schedule"} disabled={med ? editingReview : step !== "schedule"} aria-label={t("Schedule")}>
+      {!med && <p className="med-schedule-summary"><strong>{drug.name}</strong><span>{drug.strength} · {drug.form}</span></p>}
+      <fieldset className="med-options">
+        <legend>{t("Prescribed dose per administration")}</legend>
+        {keepSavedDose ? (
+          <div className="legacy-dose">
+            <p><strong>{t("Previously recorded dose")}</strong> · {savedDose}</p>
+            <button type="button" className="secondary" onClick={() => setReplaceSavedDose(true)}>{t("Update prescribed dose")}</button>
+          </div>
+        ) : (
+          <div className="dose-quantity-row">
+            <label>
+              {t("Dose quantity")}
+              <input name="quantity" required value={quantity} maxLength={24}
+                placeholder={t("e.g., 1 or 1/2")}
+                onChange={(event) => setQuantity(event.target.value)} />
+            </label>
+            <label>
+              {t("Prescribed dose unit")}
+              <select required name="dose_unit" value={selectedUnit}
+                onChange={(event) => setUnitChoice(event.target.value as DoseUnit)}>
+                {!selectedUnit && <option value="">{t("Choose a unit")}</option>}
+                {allowedUnits.map((unit) => <option key={unit} value={unit}>{t(doseUnits[unit].label)}</option>)}
+              </select>
+            </label>
+          </div>
+        )}
+      </fieldset>
+      {!keepSavedDose && !allowedUnits.length && (
+        <p className="muted">{t("No supported unit for this form. Check the pharmaceutical form on the prescription.")}</p>
+      )}
       <fieldset className="med-options">
         <legend>{t("Frequency")}</legend>
         {(
@@ -320,7 +455,8 @@ export function MedicationForm({
                   type="checkbox"
                   name="weekday"
                   value={i}
-                  defaultChecked={med?.details.weekdays?.includes(i)}
+                  checked={selectedDays.includes(i)}
+                  onChange={(event) => setSelectedDays(event.target.checked ? [...selectedDays, i].sort() : selectedDays.filter((day) => day !== i))}
                 />
                 {t(day)}
               </label>
@@ -336,7 +472,8 @@ export function MedicationForm({
               min="1"
               max="365"
               required
-              defaultValue={med?.details.interval || 1}
+              value={interval}
+              onChange={(event) => setIntervalValue(event.target.value)}
             />
           </label>
         )}
@@ -388,10 +525,12 @@ export function MedicationForm({
         <input
           type="date"
           required
+          readOnly={startLocked}
           value={start}
           onChange={(e) => setStart(e.target.value)}
         />
       </label>
+      {startLocked && <p className="muted">{t("The start date is locked because this schedule has begun.")}</p>}
       <label className="check">
         <input
           type="checkbox"
@@ -432,6 +571,100 @@ export function MedicationForm({
           {t("Upcoming and overdue reminders")}
         </label>
       </details>
+      {med && (
+        <fieldset className="med-options">
+          <legend>{t("When should this change take effect?")}</legend>
+          {[
+            ["today", t("Today") + " · " + formatDay(today)],
+            ["tomorrow", t("Tomorrow") + " · " + formatDay(tomorrow)],
+            ["custom", t("Choose a future date")],
+          ].map(([value, label]) => (
+            <label className="check" key={value}>
+              <input type="radio" name="effective_choice" checked={effectiveChoice === value}
+                onChange={() => setEffectiveChoice(value)} />{label}
+            </label>
+          ))}
+          {effectiveChoice === "custom" && (
+            <label>{t("Effective date")}<input type="date" min={tomorrow} required value={customEffective}
+              onChange={(event) => setCustomEffective(event.target.value)} /></label>
+          )}
+          <label>{t("Reason for change")}<textarea value={reason} required maxLength={1500}
+            onChange={(event) => setReason(event.target.value)} /></label>
+          <p className="muted">{t("Use updated instructions from the patient’s healthcare professional for changes to the prescribed schedule.")}</p>
+        </fieldset>
+      )}
+      </fieldset>
+      {med && editingReview && review && revision && (
+        <>
+          <h2 ref={stepHeading} tabIndex={-1}>{t("Update medication schedule")}</h2>
+          <p>{patient.name} · {t("Effective date")} {formatDay(revision.day)} · {timeZoneLabel(zone, locale, workspace.now)}</p>
+          <div className="schedule-comparison">
+            {([[med.details, med.name, "Current schedule"], [review, review.name, "Updated schedule"]] as const)
+              .map(([details, name, title]) => (
+                <section key={title}>
+                  <h3>{t(title)}</h3>
+                  <p><strong>{name}</strong> · {details.strength} · {details.form}</p>
+                  <p>{details.dosage} · {frequencyLabel(details, t)}</p>
+                  <p>{details.times?.map((value) => displayScheduleTime(value, locale)).join(", ")}</p>
+                  <p>{details.start && formatDay(details.start)} – {details.end ? formatDay(details.end) : t("Ongoing Medication")}</p>
+                  <p>{details.instructions}</p>
+                </section>
+              ))}
+          </div>
+          <p><strong>{t("Reason for change")}</strong> · {reason.trim()}</p>
+          <section className="revision-impact">
+            <h3>{t("Dose records that will stay")}</h3>
+            <p>{t("Recorded doses and doses needing verification stay on their original schedule.")}</p>
+            {revision.kept.length > 0 && (
+              <ul>{revision.kept.map((d) => (
+                <li key={d.id}>{formatDay(localDay(d.scheduled_at, zone))} · {displayTime(d.scheduled_at, zone, locale)} · {t(
+                  d.outcome === "given" ? "Recorded as given" : d.outcome === "not_given" ? "Not given" : d.outcome === "verify" ? "Needs verification" : Date.parse(d.scheduled_at) <= Date.parse(workspace.now) ? "Overdue – Unconfirmed" : "Original schedule",
+                )}</li>
+              ))}</ul>
+            )}
+          </section>
+          <section className="revision-impact">
+            <h3>{t("From the effective date")}</h3>
+            <p>{t("Affected upcoming doses are cancelled in History. New doses follow the updated schedule.")}</p>
+            {revision.affected.length > 0 && (
+              <ul>{revision.affected.map((d) => (
+                <li key={d.id}>
+                  {formatDay(localDay(d.scheduled_at, zone))} · {displayTime(d.scheduled_at, zone, locale)} · {t(d.handoff_to ? "Handoff pending" : d.owner_id ? "Claimed" : "Unclaimed")}
+                  {d.owner_id && <> · {workspace.members.find((m) => m.user_id === d.owner_id)?.name}</>}
+                </li>
+              ))}</ul>
+            )}
+            {affectedClaims.length > 0 && <p>{t("Responsible caregivers will be notified and can claim replacement doses.")}</p>}
+          </section>
+          {needsReview && (
+            <label className="check"><input type="checkbox" name="review_confirmed" value="yes" required />{t(affectedClaims.length
+              ? "I reviewed the affected claims with the responsible caregivers and confirmed the effective date."
+              : "I reviewed affected doses and confirmed when this change should take effect.")}</label>
+          )}
+          {pendingHandoffs && (
+            <label className="check"><input type="checkbox" name="cancel_handoffs" value="yes" required />{t("Cancel the affected handoff requests and notify the caregivers.")}</label>
+          )}
+        </>
+      )}
+      {!med && step === "review" && review && (
+        <>
+          <p>{t("Check these details against the prescription before saving.")}</p>
+          <dl className="dose-facts med-review">
+            <dt>{t("Patient")}</dt><dd>{patient.name}</dd>
+            <dt>{t("Medication name")}</dt><dd>{review.name}</dd>
+            <dt>{t("Medication strength")}</dt><dd>{review.strength}</dd>
+            <dt>{t("Pharmaceutical form")}</dt><dd>{review.form}</dd>
+            <dt>{t("Prescribed dose per administration")}</dt><dd>{review.dosage}</dd>
+            <dt>{t("Frequency")}</dt><dd>{frequencyLabel(review, t)}</dd>
+            <dt>{t("Scheduled times")}</dt>
+            <dd>{review.times.map((time) => displayScheduleTime(time, locale)).join(", ")} · {timeZoneLabel(zone, locale, new Date().toISOString())}</dd>
+            <dt>{t("Start date")}</dt><dd>{new Date(review.start).toLocaleDateString(locale, { timeZone: "UTC", dateStyle: "medium" })}</dd>
+            <dt>{t("End date")}</dt><dd>{review.end ? new Date(review.end).toLocaleDateString(locale, { timeZone: "UTC", dateStyle: "medium" }) : t("Ongoing Medication")}</dd>
+            <dt>{t("Reminders")}</dt><dd>{t(review.remind === "yes" ? "On" : "Off")}</dd>
+            {review.instructions && <><dt>{t("Special instructions")}</dt><dd>{review.instructions}</dd></>}
+          </dl>
+        </>
+      )}
     </Form>
   );
 }
