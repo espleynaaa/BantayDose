@@ -193,7 +193,7 @@ input:is([type=checkbox],[type=radio]) { width: 20px; height: 20px; flex: none; 
 .avatar-options label:has(:focus-visible) { outline: 3px solid #1765ae; outline-offset: 2px; }
 .avatar-check { position: absolute; right: 3px; top: 3px; color: var(--emerald); pointer-events: none; }
 .avatar-picker legend span, .muted { color: var(--secondary); }
-.invite-card code { font-size: 1rem; font-weight: 650; }
+.invite-card input.invitation-digits { width: 7ch; font-size: 1.6rem; font-weight: 650; letter-spacing: .12em; font-variant-numeric: tabular-nums; }
 .dose-dialog { border: 1px solid var(--border); padding: 0; width: min(480px,calc(100vw - 32px)); max-height: 90dvh; margin: auto; color: var(--pine); background: white; border-radius: 12px; overflow-wrap: anywhere; }
 .dose-dialog::backdrop { background: #102e2870; }
 .dialog-body { padding: 20px 24px; display: grid; gap: 12px; }

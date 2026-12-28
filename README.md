@@ -9,7 +9,9 @@ BantayDose coordinates a patient’s medication schedule across a care group. Su
 1. Install dependencies with Node.js 22 and `npm ci --legacy-peer-deps`.
 2. For local Supabase, start Docker and run `supabase start` from this directory. For an existing project, apply outstanding files in [supabase/migrations](supabase/migrations) in filename order. Preserve existing data when upgrading.
 3. Copy [.env.example](.env.example) to `.env.local` and set the project URL and publishable key. Start Next.js with `npm run dev`.
-4. Register with an email address and password. Registration signs you in immediately with the local hackathon configuration. Create a care group or enter a caregiver invitation. The first group member becomes Care Admin.
+4. Register with an email address and password. Registration signs you in immediately with the local hackathon configuration. Create a care group, enter a four-digit invitation code, or scan the Care Admin's QR code. A caregiver gets access after approval.
+
+Apply the [four-digit invitation migration](supabase/migrations/202612280001_four_digit_invitations.sql) before deploying the updated invitation form. New codes expire after 30 minutes. The code and QR share one use. Previously issued QR codes and links retain their original expiration.
 
 ## Hosted setup
 

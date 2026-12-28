@@ -121,6 +121,14 @@ try {
     const { op, x } = route.request().postDataJSON();
     calls.push(op);
     let result = {};
+    if (op === "join") {
+      if (x.code === "a".repeat(32)) {
+        return route.fulfill({ json: { error: "Invitation invalid, used or expired" } });
+      }
+      assert.equal(x.code, "0074");
+      state.requests = [{ id: randomUUID(), user_id: user, household_id: group, state: "pending" }];
+      result = { id: group };
+    }
     if (op === "create") {
       state.groups = [
         {
@@ -183,7 +191,7 @@ try {
     }
     if (op === "continue_medications") state.groups[0].setup_step = 4;
     if (op === "invite") {
-      state.invitations = [{ id: randomUUID(), code: "FAMILY123", state: "open", expires_at: new Date(Date.now() + 86400000).toISOString() }];
+      state.invitations = [{ id: randomUUID(), code: randomUUID().replaceAll("-", ""), short_code: "0074", state: "open", expires_at: new Date(Date.now() + 1800000).toISOString() }];
     }
     if (op === "skip") state.groups[0].setup_step = 6;
     if (op === "finish") state.groups[0].setup_step = 6;
@@ -256,6 +264,18 @@ try {
   await p.reload();
   await p.locator('.profile summary img[src="/avatars/older-woman.webp"]').waitFor();
   await p.getByRole("heading", { name: "Your care groups" }).waitFor();
+  await p.goto(new URL("/?invite=" + "a".repeat(32), url).href);
+  await p.getByText("Invitation ready. Send your request for the Care Admin to approve.").waitFor();
+  await p.getByRole("button", {name:"Request membership"}).click();
+  await p.getByRole("alert").filter({hasText:"Invitation invalid, used or expired"}).waitFor();
+  await p.getByRole("button", {name:"Enter a code instead"}).click();
+  const joinCode = p.getByLabel("4-digit invitation code");
+  await joinCode.fill("123");
+  assert.equal(await joinCode.evaluate(el => el.checkValidity()), false);
+  await joinCode.fill("0074");
+  assert.equal(await joinCode.evaluate(el => el.checkValidity()), true);
+  await p.getByRole("button", {name:"Request membership"}).click();
+  await p.getByText(/Membership request · pending/i).waitFor();
   assert.equal(await p.locator(".driver-popover").count(), 0);
   await p.getByLabel("Care group name").fill("Our family");
   await p
@@ -351,9 +371,9 @@ try {
   await p.getByRole("button", { name: "Continue to invitations" }).click();
   await p.getByText("Step 4 of 4", { exact: true }).waitFor();
   await p.getByRole("button", { name: "Generate invitation" }).click();
-  const invitation = await p.getByLabel("Invitation link").inputValue();
-  assert.equal(new URL(invitation).searchParams.get("invite"), "FAMILY123");
-  assert.equal(new URL(invitation).origin, new URL(url).origin);
+  await p.locator(".invite-card input[readonly]").waitFor();
+  assert.equal(await p.getByLabel("4-digit invitation code").inputValue(), "0074");
+  assert.equal(await p.locator(".invite-card svg").count(), 1);
   await p.getByRole("button", { name: "Skip for now" }).click();
   await sync();
   // An unbroken name stresses the banner, menu, and patient selector at narrow widths.

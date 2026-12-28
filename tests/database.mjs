@@ -144,6 +144,12 @@ try {
   }
   for (const file of ["202612240002_care_groups.sql","202612240003_workspace.sql","202612240004_profiles.sql","202612240005_coordination.sql","202612240006_simple_patient_profiles.sql","202612250001_medication_lookup.sql"])
     await admin.query(await readFile("supabase/migrations/"+file,"utf8"));
+  const olderInvite=(await admin.query("insert into public.care_invitations(household_id) select id from public.households limit 1 returning id,code,expires_at")).rows[0];
+  await admin.query(await readFile("supabase/migrations/202612280001_four_digit_invitations.sql","utf8"));
+  const upgraded=(await admin.query("select code,short_code,expires_at from public.care_invitations where id=$1",[olderInvite.id])).rows[0];
+  assert.equal(upgraded.code,olderInvite.code);
+  assert.match(upgraded.short_code,/^[0-9]{4}$/);
+  assert.deepEqual(upgraded.expires_at,olderInvite.expires_at);
   const action=(c,op,g=null,p=null,x={})=>scalar(c,"select public.care_action($1,$2,$3,$4)",[op,g,p,x]);
   const view=(c,g)=>scalar(c,"select public.group_workspace($1)",[g]);
   const {id:g}=await action(ana,"create",null,null,{name:"Care team",timezone:"Asia/Manila"});
@@ -159,10 +165,13 @@ try {
   assert.equal((await view(ana,g)).groups.find(a=>a.id===g).setup_step,3);
   await action(ana,"continue_medications",g);
   const {code}=await action(ana,"invite",g,p);
+  assert.match(code,/^[0-9]{4}$/);
+  const scannedToken=(await view(ana,g)).invitations.find(i=>i.short_code===code).code;
   assert.equal((await view(ana,g)).groups.find(a=>a.id===g).setup_step,4);
   await action(nico,"join",null,null,{code});
   assert.equal((await view(nico,g)).patients.length,0);
-  await assert.rejects(action(nico,"join",null,null,{code}));
+  assert.equal((await action(nico,"join",null,null,{code})).error,"Invitation invalid, used or expired");
+  await assert.rejects(action(nico,"join",null,null,{code:scannedToken}));
   const request=(await view(ana,g)).requests.find(r=>r.household_id===g);
   await action(ana,"approve",g,null,{id:request.id});
   await action(ana,"finish",g);
@@ -203,8 +212,14 @@ try {
   assert.equal(revised.doses.find(d=>d.id===id).medication_id,original.id);
   assert.equal(revised.medications.find(m=>m.id===original.id).details.dosage,"As directed");
   const revoked=await action(ana,"invite",g,p);
-  await action(ana,"revoke",g,null,{id:(await view(ana,g)).invitations.find(i=>i.code===revoked.code).id});
-  await assert.rejects(action(nico,"join",null,null,{code:revoked.code}));
+  await action(ana,"revoke",g,null,{id:(await view(ana,g)).invitations.find(i=>i.short_code===revoked.code).id});
+  assert.equal((await action(nico,"join",null,null,{code:revoked.code})).error,"Invitation invalid, used or expired");
+  const expiring=await action(ana,"invite",g,p);
+  await admin.query("update public.care_invitations set expires_at=now()-interval '1 second' where short_code=$1",[expiring.code]);
+  for (let i=0;i<2;i++)
+    assert.equal((await action(nico,"join",null,null,{code:expiring.code})).error,"Invitation invalid, used or expired");
+  assert.equal((await action(nico,"join",null,null,{code:expiring.code})).error,"Too many tries. Try again in 10 minutes.");
+  console.log("PASS four-digit invitations, single use across code and QR, expiry, revocation and attempt limit");
   await ana.query("select public.select_care_group($1)",[g]);
   assert.equal(await scalar(ana,"select last_group from public.care_profiles where user_id=auth.uid()"),g);
   await action(ana,"correct",g,p,{id,corrected_outcome:"verify",notes:"Review requested"});
@@ -218,7 +233,8 @@ try {
   await admin.query("update auth.users set email_confirmed_at=now() where id=$1",[newId]);
   const secondGroup=(await action(newcomer,"create",null,null,{name:"Second family",timezone:"UTC"})).id;
   const joinOther=await action(newcomer,"invite",secondGroup);
-  await action(ana,"join",null,null,{code:joinOther.code});
+  const otherQR=(await view(newcomer,secondGroup)).invitations.find(i=>i.short_code===joinOther.code).code;
+  await action(ana,"join",null,null,{code:otherQR});
   await action(newcomer,"approve",secondGroup,null,{id:(await view(newcomer,secondGroup)).requests[0].id});
   await assert.rejects(action(ana,"settings",secondGroup,null,{name:"Unauthorized rename"}));
   await action(newcomer,"transfer",secondGroup,null,{target:anaId});

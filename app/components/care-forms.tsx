@@ -109,30 +109,35 @@ export function GroupForm({
 }
 export function JoinForm({ act }: { act: Act }) {
   const { t } = useLanguage();
+  const inviteParam = new URLSearchParams(location.search).get("invite") ?? "";
+  const [useScan, setUseScan] = useState(true);
+  const scanned = useScan && /^[a-f0-9]{32}$/i.test(inviteParam);
   return (
     <Form
       label="Request membership"
       submit={async (f) => {
-        const raw = String(f.get("code")).trim();
-        const code = raw.includes("://")
-          ? new URL(raw).searchParams.get("invite")
-          : raw;
+        const code = scanned ? inviteParam : String(f.get("code")).trim();
         if (await act("join", null, { code })) {
           history.replaceState(null, "", location.pathname);
         }
       }}
     >
-      <label>
-        {t("Invitation code or link")}
-        <input
-          name="code"
-          required
-          defaultValue={
-            new URLSearchParams(location.search).get("invite") ?? ""
-          }
-        />
-      </label>
-      <p>{t("Or scan the invitation QR code with your phone camera.")}</p>
+      {scanned ? (
+        <>
+          <p>{t("Invitation ready. Send your request for the Care Admin to approve.")}</p>
+          <button type="button" onClick={() => setUseScan(false)}>{t("Enter a code instead")}</button>
+        </>
+      ) : (
+        <>
+          <label>
+            {t("4-digit invitation code")}
+            <input name="code" type="text" inputMode="numeric" pattern="[0-9]{4}"
+              maxLength={4} minLength={4} autoComplete="off" required
+              defaultValue={/^[0-9]{4}$/.test(inviteParam) ? inviteParam : ""} />
+          </label>
+          <p>{t("Or scan the invitation QR code with your phone camera.")}</p>
+        </>
+      )}
     </Form>
   );
 }
@@ -253,20 +258,19 @@ export function Invite({
         const url = location.origin + "/?invite=" + i.code;
         return (
           <article className="invite-card" key={i.id}>
+            {i.short_code && (
+              <label>
+                {t("4-digit invitation code")}
+                <input className="invitation-digits" readOnly value={i.short_code} onFocus={(e) => e.target.select()} />
+              </label>
+            )}
+            <p>{t(i.short_code ? "Share this code or let the caregiver scan the QR code. Each invitation works once." : "Scan this QR code to request membership.")}</p>
             <QRCodeSVG
               value={url}
               size={148}
               marginSize={4}
               title={t("Join {group}", { group: group.name })}
             />
-            <p>{t("Scan with your camera or share this single-use link.")}</p>
-            <label>
-              {t("Invitation link")}
-              <input readOnly value={url} onFocus={(e) => e.target.select()} />
-            </label>
-            <p>
-              {t("Code")} <code>{i.code}</code>
-            </p>
             <small>{t("Expires")} {new Date(i.expires_at).toLocaleString(locale, { timeZone: group.timezone })}</small>
             <button
               onClick={() => {

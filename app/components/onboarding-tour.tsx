@@ -27,7 +27,7 @@ export function OnboardingTour({ user, screen, replay }: {
       step(undefined, "Welcome to BantayDose", "Coordinate medications with your care group. You can skip this guide and open it again from your account menu."),
       ...(screen === "groups" ? [
         step("#create-group", "Create a care group", "Create a group, add a patient, then enter the schedule from their prescription."),
-        step("#join-group", "Join a care group", "Have an invitation? Use its code or link and wait for the group administrator to approve your request."),
+        step("#join-group", "Join a care group", "Enter the four digits from your Care Admin or scan their QR code. They’ll review your request."),
       ] : screen === "setup" ? [
         step(".wizard", "Set up your care group", "Create a group, add a patient, then enter the schedule from their prescription."),
       ] : []),

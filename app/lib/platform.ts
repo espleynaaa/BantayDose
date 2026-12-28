@@ -83,6 +83,7 @@ export type Data = {
   invitations: {
     id: string;
     code: string;
+    short_code?: string | null;
     state: string;
     expires_at: string;
   }[];
@@ -257,6 +258,7 @@ export function usePlatform(user: string) {
         .rpc("care_action", { op, g: group, p, x })
         .abortSignal(AbortSignal.timeout(15000));
       if (r.error) throw Error(r.error.message);
+      if (r.data?.error) throw Error(r.data.error);
       result = r.data ?? {};
       if (op === "join" && r.data?.id)
         localStorage.setItem("care-request-" + user, r.data.id);
