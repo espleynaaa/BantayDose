@@ -25,6 +25,7 @@ import {
   timeZoneLabel,
 } from "../lib/platform";
 import { Form } from "./care-forms";
+import { PatientPortrait } from "./patient-portrait";
 type PredictionFeatures = {
   scheduled_hour: number;
   day_of_week: number;
@@ -216,7 +217,7 @@ export function PlatformDose({
 }) {
   const { t, locale } = useLanguage();
   const ref = useRef<HTMLDialogElement>(null);
-  const [mode, setMode] = useState("");
+  const [mode, setMode] = useState<"" | "given" | "not_given" | "verify" | "request" | "correct">(review ? "given" : "");
   const [prediction, setPrediction] = useState<{
     prediction: 0 | 1;
     unconfirmed_probability: number;
@@ -320,14 +321,20 @@ export function PlatformDose({
           <dt>{t("Patient")}</dt><dd className="review-patient"><PatientPortrait patient={patient} />{patient.name}</dd>
           <dt>{t("Medication")}</dt><dd>{med.name} {med.details.strength}</dd>
           <dt>{t("Prescribed dose per administration")}</dt><dd>{med.details.dosage}</dd>
-          <dt>{t("Scheduled time")}</dt><dd>
-          {new Date(d.scheduled_at).toLocaleDateString(locale, {
-            timeZone: group.timezone,
-          })}{" "}
-          {displayTime(d.scheduled_at, group.timezone, locale)} (
-          {group.timezone})
-        </p>
-        <p>{med.details.instructions}</p>
+          <dt>{t("Scheduled time")}</dt>
+          <dd>
+            {new Date(d.scheduled_at).toLocaleDateString(locale, {
+              timeZone: group.timezone,
+            })}{" "}
+            {displayTime(d.scheduled_at, group.timezone, locale)} ({group.timezone})
+          </dd>
+          {med.details.instructions && (
+            <>
+              <dt>{t("Special instructions")}</dt>
+              <dd>{med.details.instructions}</dd>
+            </>
+          )}
+        </dl>
         <DoseStatus d={d} data={data} />
         {d.administered_at && (
           <p>
