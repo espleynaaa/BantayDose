@@ -6,7 +6,9 @@ import {
   Clock3,
   UserRound,
   CircleCheck,
-  CircleAlert,
+  CircleHelp,
+  CircleMinus,
+  Hand,
   ArrowRightLeft,
   CalendarDays,
   X,
@@ -19,8 +21,10 @@ import {
   type Medication,
   type Patient,
   displayTime,
+  timeZoneLabel,
 } from "../lib/platform";
 import { Form } from "./care-forms";
+import { PatientPortrait } from "./patient-portrait";
 export const eventLabel: Record<string, string> = {
   claim: "Claimed",
   confirm: "Recorded as given",
@@ -43,9 +47,9 @@ export function DoseStatus({ d, data }: { d: DoseRow; data: Data }) {
     d.outcome === "given"
       ? [CircleCheck, "Recorded as given"]
       : d.outcome === "not_given"
-        ? [CircleAlert, "Not given"]
+        ? [CircleMinus, "Not given"]
         : d.outcome === "verify"
-          ? [CircleAlert, "Needs verification"]
+          ? [CircleHelp, "Needs verification"]
           : d.handoff_to
             ? [ArrowRightLeft, "Handoff pending"]
             : d.owner_id
@@ -54,13 +58,13 @@ export function DoseStatus({ d, data }: { d: DoseRow; data: Data }) {
                 ? [Clock3, "Unclaimed"]
                 : [CalendarDays, "Upcoming · Unclaimed"];
   return (
-    <span className="dose-status">
-      <Icon size={18} />
+    <span className="dose-status" data-outcome={d.cancelled ? "cancelled" : d.outcome ?? "open"}>
+      <Icon size={18} aria-hidden="true" />
       <span>
         {t(label)}
-        {owner && " · " + owner}
+        {owner && <small className="responsible">{t("Caregiver")}: {owner}</small>}
         {!d.cancelled && past && !["given", "not_given"].includes(d.outcome ?? "") && (
-          <small>{t("Overdue – Unconfirmed")}</small>
+          <small className="overdue">{t("Overdue – Unconfirmed")}</small>
         )}
       </span>
     </span>
@@ -75,6 +79,7 @@ export function PlatformDose({
   user,
   act,
   ready,
+  review,
   close,
 }: {
   d: DoseRow;
@@ -85,11 +90,12 @@ export function PlatformDose({
   user: string;
   act: Act;
   ready: boolean;
+  review?: boolean;
   close: () => void;
 }) {
   const { t, locale } = useLanguage();
   const ref = useRef<HTMLDialogElement>(null);
-  const [mode, setMode] = useState("");
+  const [mode, setMode] = useState<"" | "given" | "not_given" | "verify" | "correct" | "request">(review ? "given" : "");
   useEffect(() => {
     const el = ref.current;
     el?.showModal();
@@ -128,23 +134,24 @@ export function PlatformDose({
       <div className="dialog-body">
         <div className="dialog-heading">
           <h2 id="dose-heading">
-            {mode === "given" ? t("Review administration") : t("Dose details")}
+            {mode === "given" ? t("Check before recording") : t("Dose details")}
           </h2>
           <button aria-label={t("Close")} className="square" onClick={close}>
             <X />
           </button>
         </div>
-        <p>
-          {patient.name} · {med.name} {med.details.strength}
-        </p>
-        <p>
-          {med.details.dosage} ·{" "}
+        <dl className="dose-facts">
+          <dt>{t("Patient")}</dt><dd className="review-patient"><PatientPortrait patient={patient} />{patient.name}</dd>
+          <dt>{t("Medication")}</dt><dd>{med.name} {med.details.strength}</dd>
+          <dt>{t("Prescribed dose per administration")}</dt><dd>{med.details.dosage}</dd>
+          <dt>{t("Scheduled time")}</dt><dd>
           {new Date(d.scheduled_at).toLocaleDateString(locale, {
             timeZone: group.timezone,
           })}{" "}
-          {displayTime(d.scheduled_at, group.timezone, locale)} ({group.timezone})
-        </p>
-        <p>{med.details.instructions}</p>
+          {displayTime(d.scheduled_at, group.timezone, locale)} · {timeZoneLabel(group.timezone, locale, d.scheduled_at)}
+          </dd>
+          {med.details.instructions && <><dt>{t("Special instructions")}</dt><dd>{med.details.instructions}</dd></>}
+        </dl>
         <DoseStatus d={d} data={data} />
         {d.administered_at && (
           <p>
@@ -152,7 +159,7 @@ export function PlatformDose({
             {new Date(d.administered_at).toLocaleString(locale, {
               timeZone: group.timezone,
             })}{" "}
-            · {group.timezone}
+            · {timeZoneLabel(group.timezone, locale, d.administered_at)}
           </p>
         )}
         {d.recorded_at && (
@@ -162,7 +169,7 @@ export function PlatformDose({
         <fieldset disabled={!ready} className="action-stack">
           {!d.owner_id && open && (
             <button className="primary" onClick={() => submit("claim")}>
-              {t("I’ll handle this")}
+              <Hand size={18} aria-hidden="true" />{t("I’ll handle this")}
             </button>
           )}
           {d.handoff_to === user && (
@@ -175,29 +182,26 @@ export function PlatformDose({
           )}
           {mine && open && !mode && (
             <>
-              {[
-                ["given", "Record as given"],
-                ["not_given", "Record not given"],
-                ["verify", "Needs verification"],
-              ].map(([op, label]) => (
-                <button disabled={!due} key={op} onClick={() => setMode(op)}>
-                  {t(label)}
-                </button>
-              ))}
+              <button className="dose-choice" disabled={!due} onClick={() => setMode("given")}>
+                <CircleCheck aria-hidden="true" size={20} />{t("Record as given")}
+              </button>
+              <button className="dose-choice" disabled={!due} onClick={() => setMode("not_given")}>
+                <CircleMinus aria-hidden="true" size={20} />{t("Record not given")}
+              </button>
+              <button className="dose-choice" disabled={!due} onClick={() => setMode("verify")}>
+                <CircleHelp aria-hidden="true" size={20} />{t("Unsure if it was given")}
+              </button>
               {!d.outcome && !d.handoff_to && allowed.length > 0 && (
-                <button onClick={() => setMode("request")}>
-                  {t("Request handoff")}
+                <button className="dose-choice" onClick={() => setMode("request")}>
+                  <ArrowRightLeft aria-hidden="true" size={20} />{t("Request handoff")}
                 </button>
               )}
             </>
           )}
-          {mine && open && mode && mode !== "correct" && (
+          {mine && open && mode && mode !== "correct" && (mode === "request" ? !d.handoff_to && !d.outcome : due) && (
             <Form
-              label={
-                mode === "request"
-                  ? "Send handoff request"
-                  : "Confirm " + (eventLabel[mode] ?? "as given")
-              }
+              label={{ request: "Send handoff request", given: "Confirm as given",
+                not_given: "Confirm as not given", verify: "Save as needs verification" }[mode]}
               submit={async (f) => {
                 const x: Record<string, unknown> = Object.fromEntries(f);
                 if (mode === "given")
@@ -207,6 +211,7 @@ export function PlatformDose({
             >
               {mode === "request" ? (
                 <>
+                  <p>{t("You’re still responsible for this dose until the other caregiver accepts.")}</p>
                   <label>
                     {t("Receiving caregiver")}
                     <select name="target" required>
@@ -231,7 +236,7 @@ export function PlatformDose({
                 <>
                   {mode === "given" && (
                     <label>
-                      {t("Actual administration time (your device time)")}
+                      {t("When was it given? (Use your device’s time.)")}
                       <input
                         type="datetime-local"
                         required
@@ -294,7 +299,7 @@ export function PlatformDose({
           {mode && <button onClick={() => setMode("")}>{t("Cancel")}</button>}
         </fieldset>
         {error && <p role="alert">{t(error)}</p>}
-        <h3>{t("Activity timeline")}</h3>
+        {data.events.some((e) => e.dose_id === d.id) && <h3>{t("Dose history")}</h3>}
         {data.events
           .filter((e) => e.dose_id === d.id)
           .map((e) => (

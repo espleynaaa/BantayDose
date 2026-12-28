@@ -245,7 +245,7 @@ try {
   await p.getByLabel("Confirm password").fill("test-password");
   await p.getByRole("button", { name: "Register", exact: true }).click();
   const sync = () =>
-    p.getByText("Live sync", { exact: true }).waitFor({ timeout: 18000 });
+    p.getByText("Up to date", { exact: true }).waitFor({ timeout: 18000 });
   await sync();
   assert.equal(signupRequests, 1);
   assert.equal(signupMetadata.avatar_id, "older-woman");
@@ -415,6 +415,10 @@ try {
   await sync();
   await p.setViewportSize({ width: 320, height: 568 });
   await p.getByRole("button", { name: "I’ll handle this" }).click();
+  await p.getByRole("button", { name: "Record as given", exact: true }).click();
+  await p.getByRole("dialog").getByRole("heading", { name: "Check before recording" }).waitFor();
+  await p.getByRole("button", { name: "Close", exact: true }).click();
+  assert.equal(calls.includes("given"), false);
   await p.getByRole("button", { name: /Amlodipine/ }).click();
   await p.keyboard.press("Escape");
   assert.equal(await p.getByRole("dialog").count(), 0);
@@ -432,7 +436,8 @@ try {
   state.members[0].role = "caregiver";
   await p.evaluate(() => window.dispatchEvent(new Event("focus")));
   await p.getByRole("button", { name: "Accept handoff" }).click();
-  await p.getByRole("button", { name: "Record as given" }).click();
+  await p.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+  await p.getByRole("button", { name: "Record as given", exact: true }).click();
   assert.ok(await p.getByRole("dialog").evaluate(el => el.scrollWidth <= el.clientWidth));
   await p.getByRole("button", { name: "Confirm as given" }).click();
   await p.getByText(/Administered /).waitFor();
@@ -452,6 +457,16 @@ try {
   }
   await p.getByRole("button", { name: "Tapos na" }).click();
   await p.locator(".driver-popover").waitFor({ state: "detached" });
+  await p.getByRole("link", { name: "Ngayon", exact: true }).click();
+  await p.locator('.dose-status[data-outcome="given"]').filter({ hasText: "Naitala na ang pagbibigay" }).first().waitFor();
+  await fits("Tagalog dose status on a phone");
+  const selectorBounds = await p.locator(".patient-select select").boundingBox();
+  assert.ok(selectorBounds && selectorBounds.width >= 160, "Patient selector has room on a 320px phone");
+  await p.setViewportSize({ width: 768, height: 820 });
+  await fits("Tagalog tablet header");
+  const bellBounds = await p.getByRole("button", { name: /Abiso,/ }).locator("svg").boundingBox();
+  assert.ok(bellBounds && bellBounds.width >= 18, "Alerts icon remains visible on a tablet");
+  await p.setViewportSize({ width: 320, height: 568 });
   await p.getByRole("link", { name: "Mga gamot" }).click();
   await p.getByRole("heading", { name: "Mga gamot", exact: true }).waitFor();
   await p.getByRole("heading", { name: /Amlodipine/ }).waitFor();

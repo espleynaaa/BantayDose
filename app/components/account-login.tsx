@@ -1,10 +1,9 @@
 "use client";
 import { useLanguage, LanguagePicker } from "./language";
-
 import Image from "next/image";
+
 import { useEffect, useState, type FormEvent } from "react";
 import { Form } from "./care-forms";
-import { HeartHandshake } from "lucide-react";
 import { Brand } from "./sign-in";
 import { AvatarPicker } from "./account-avatar";
 import { createClient } from "@/utils/supabase/client";
@@ -115,28 +114,11 @@ export function AccountLogin() {
         <LanguagePicker />
       </header>
       <main id="main" className="welcome-main">
-        <section className="welcome-art">
-          <div className="welcome-copy">
-            <HeartHandshake />
-            <h1>
-              {t("Every dose.")}
-              <br />
-              {t("Every caregiver.")}
-              <br />
-              <em>{t("In sync.")}</em>
-            </h1>
-            <p>{t("One shared medication schedule for your care group.")}</p>
-          </div>
-          <Image
-            className="welcome-portrait"
-            src="/caregiver-garden.webp"
-            alt=""
-            width={494}
-            height={245}
-          />
-        </section>
         <section className="login-card">
-          <h2>{register ? t("Create your account") : t("Welcome back")}</h2>
+          <header className="login-heading">
+            <h1>{register ? t("Create your account") : t("Welcome back")}</h1>
+            <Image src="/caregiver-garden.webp" width={116} height={58} alt="" />
+          </header>
           <form className="email-form" onSubmit={submit}>
             {register && (
               <>
@@ -184,7 +166,7 @@ export function AccountLogin() {
               </>
             )}
             <button className="primary" disabled={busy}>
-              {register ? t("Register") : t("Sign in")}
+              {busy ? t(register ? "Creating account…" : "Signing in…") : register ? t("Register") : t("Sign in")}
             </button>
           </form>
           <button

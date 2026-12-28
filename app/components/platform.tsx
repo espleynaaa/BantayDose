@@ -1,7 +1,7 @@
 "use client";
 import { useLanguage, LanguagePicker, notificationText } from "./language";
 
-import Image from "next/image";
+import { PatientPortrait } from "./patient-portrait";
 import { useEffect, useRef, useState } from "react";
 import {
   Bell,
@@ -9,9 +9,13 @@ import {
   History,
   Pill,
   UsersRound,
-  Radio,
+  Check,
+  ClipboardCheck,
+  Hand,
+  Clock3,
   WifiOff,
   ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { Brand } from "./sign-in";
 import { AccountDetails } from "./account-login";
@@ -25,6 +29,7 @@ import {
   usePlatform,
   displayTime,
   localDay,
+  timeZoneLabel,
 } from "../lib/platform";
 import {
   Form,
@@ -36,6 +41,7 @@ import {
 } from "./care-forms";
 import { MedicationForm, frequencyLabel } from "./medication-form";
 import { PlatformDose, DoseStatus, eventLabel } from "./platform-dose";
+
 const tabs = [
   { name: "Today", icon: CalendarDays },
   { name: "Medications", icon: Pill },
@@ -69,20 +75,20 @@ export function Platform({
         : "",
     ),
     [patientId, setPatient] = useState(""),
-    [selected, setSelected] = useState("");
+    [selected, setSelected] = useState<{ id: string; review?: boolean } | null>(null);
   const [edit, setEdit] = useState("");
   useEffect(() => {
     const changed = () => {
       if (!new URLSearchParams(location.search).has("invite")) setPanel("");
       setTab(tabFromUrl());
       setEdit("");
-      setSelected("");
+      setSelected(null);
     };
     const hash = () => {
       if (location.hash === "#main") return;
       setTab(tabFromUrl());
       setPanel("");
-      setSelected("");
+      setSelected(null);
       setEdit("");
     };
     const dismissMenu = (event: PointerEvent | FocusEvent) => {
@@ -119,7 +125,7 @@ export function Platform({
         localDay(data.now, group.timezone),
   );
   const done = today.filter((d) => d.outcome === "given").length;
-  const chosen = doses.find((d) => d.id === selected);
+  const chosen = doses.find((d) => d.id === selected?.id);
   function changeGroup(id: string) {
     history.replaceState(null, "", location.pathname);
     s.choose(id);
@@ -127,13 +133,13 @@ export function Platform({
     setTab("Today");
     setPatient("");
     setEdit("");
-    setSelected("");
+    setSelected(null);
   }
   function navigate(name: string) {
     setTab(name);
     setPanel("");
     setEdit("");
-    setSelected("");
+    setSelected(null);
     window.scrollTo(0, 0);
   }
   function nav(mobile: boolean) {
@@ -166,13 +172,13 @@ export function Platform({
           <div className="profile-actions">
             {group && (
               <button
-                className="square"
+                className="notice-button"
                 aria-label={
-                  t("Notifications, {n} unread", { n: data?.notifications.filter((n) => !n.is_read).length ?? 0 })
+                  t("Alerts, {n} unread", { n: data?.notifications.filter((n) => !n.is_read).length ?? 0 })
                 }
                 onClick={() => setPanel("Notifications")}
               >
-                <Bell size={20} />
+                <Bell size={20} aria-hidden="true" />{t("Alerts")}
               </button>
             )}
             <details ref={profileMenu} className="profile" onKeyDown={(event) => {
@@ -246,13 +252,13 @@ export function Platform({
                 </h1>
                 {group && (
                   <p>
-                    {group.name} · {t(admin ? "Care Admin" : "Caregiver")}
+                    {group.name}
                   </p>
                 )}
               </div>
-              <span className={s.ready ? "sync-pill" : "sync-pill disconnected"} role="status">
-                {s.ready ? <Radio size={16} /> : <WifiOff size={16} />}{" "}
-                {t(s.ready ? "Live sync" : s.busy ? "Saving" : s.offline ? "Offline" : s.refreshFailed ? "Sync paused" : "Connecting")}
+              <span className={s.ready ? "sync-state" : "sync-state disconnected"} role="status">
+                {s.ready ? <Check size={18} aria-hidden="true" /> : s.offline || s.refreshFailed ? <WifiOff size={18} aria-hidden="true" /> : <Clock3 size={18} aria-hidden="true" />}
+                {t(s.ready ? "Up to date" : s.offline ? "Offline" : s.busy ? "Saving" : s.refreshFailed ? "Updates paused" : "Connecting")}
               </span>
             </div>
             {panel && panel !== "Switch Care Group" ? (
@@ -266,7 +272,7 @@ export function Platform({
                       <p key={n.id}>
                         {notificationText(n.message, !!n.dose_id, t)} ·{" "}
                         {n.dose_id && n.patient_id && <button onClick={()=>{
-                          setPatient(n.patient_id!);setTab("Today");setPanel("");setSelected(n.dose_id!);
+                          setPatient(n.patient_id!);setTab("Today");setPanel("");setSelected({ id: n.dose_id! });
                         }}>{t("Open dose")}</button>}
                         {n.is_read ? (
                           t("Read")
@@ -390,7 +396,14 @@ export function Platform({
                 )}
               </fieldset>
             ) : (
-              <>
+              <div className={tab === "Today" ? "workspace-content today-layout" : "workspace-content"}>
+                <aside className="patient-context" aria-label={t("Patient")}>
+                {tab === "Today" && patient && (
+                  <div className="patient-identity">
+                    <PatientPortrait patient={patient} />
+                    <h2>{patient.details.preferred || patient.name}</h2>
+                  </div>
+                )}
                 <label className="patient-select">
                   {t("Patient")}
                   <select
@@ -398,7 +411,7 @@ export function Platform({
                     onChange={(e) => {
                       setPatient(e.target.value);
                       setEdit("");
-                      setSelected("");
+                      setSelected(null);
                     }}
                   >
                     {!patient && <option>{t("No patients assigned")}</option>}
@@ -410,66 +423,78 @@ export function Platform({
                     ))}
                   </select>
                 </label>
-                {tab === "Today" && (
-                  <>
-                    <section className="patient-banner">
-                      <div className="patient-copy">
-                        <h2>
-                          {patient?.details.preferred ||
-                            patient?.name ||
-                            t("No assigned patient")}
-                        </h2>
+                {tab === "Today" && patient && (
+                      <div className="patient-progress">
                         <p>
-                          {done} {t("of")} {today.length} {t("doses recorded as given")}
+                          <strong>{done} {t("of")} {today.length}</strong> {t("doses recorded as given")}
                         </p>
                         <progress aria-label={t("Today's doses recorded as given")} max={today.length || 1} value={done} />
                       </div>
-                      <Image
-                        className="patient-art"
-                        src="/caregiver-garden.webp"
-                        width={494}
-                        height={245}
-                        alt=""
-                      />
-                    </section>
-                    <h2>{t("Medication schedule")}</h2>
+                )}
+                </aside>
+                {tab === "Today" && (
+                  <section className="daily-schedule" aria-labelledby="schedule-heading">
+                    <header className="section-intro">
+                    <time className="schedule-date" dateTime={localDay(data.now, group.timezone)}>
+                      <span>{new Date(data.now).toLocaleDateString(locale, { timeZone: group.timezone, month: "short" })}</span>
+                      <strong>{new Date(data.now).toLocaleDateString(locale, { timeZone: group.timezone, day: "numeric" })}</strong>
+                    </time>
+                    <div>
+                    <h2 id="schedule-heading">{t("Medication schedule")}</h2>
                     <p>
                       {new Date(data.now).toLocaleDateString(locale, {
                         timeZone: group.timezone,
-                        dateStyle: "full",
+                        weekday: "long",
                       })}{" "}
-                      · {group.timezone}
+                      · {timeZoneLabel(group.timezone, locale, data.now)}
                     </p>
+                    </div>
+                    </header>
                     {today.length === 0 && (
                       <p className="empty">{t("No doses scheduled today")}</p>
                     )}
+                    {today.length > 0 && <div className="schedule-columns" aria-hidden="true">
+                      <span>{t("Time")}</span><span>{t("Medication")}</span><span>{t("Status")}</span>
+                    </div>}
                     {today.map((d) => {
                       const m = meds.find((m) => m.id === d.medication_id)!;
+                      const claimable = !d.owner_id && !d.outcome;
+                      const canReview = d.owner_id === user && !d.outcome && !d.handoff_to &&
+                        Date.parse(d.scheduled_at) <= Date.parse(data.now);
+                      const hasAction = claimable || canReview;
                       return (
                         <article className="schedule-row" key={d.id}>
                           <button
-                            className="row-body"
-                            onClick={() => setSelected(d.id)}
+                            className={hasAction ? "row-body" : "row-body with-detail"}
+                            onClick={() => setSelected({ id: d.id })}
                           >
-                            <Pill />
-                            <strong>
+                            <time id={`time-${d.id}`} dateTime={d.scheduled_at}>
                               {displayTime(d.scheduled_at, group.timezone, locale)}
-                            </strong>
-                            <span>
-                              {m.name}
+                            </time>
+                            <span className="dose-product" id={`medicine-${d.id}`}>
+                              <strong>{m.name}</strong>
                               <small>{m.details.dosage}</small>
                             </span>
                             <DoseStatus d={d} data={data} />
+                            {!hasAction && <ChevronRight className="detail-arrow" size={18} aria-hidden="true" />}
                           </button>
-                          {!d.owner_id && !d.outcome && (
+                          {claimable && (
                             <button
                               className="primary row-action"
+                              aria-describedby={`medicine-${d.id} time-${d.id}`}
                               disabled={!s.ready}
                               onClick={() =>
                                 act("claim", patient?.id, { id: d.id })
                               }
                             >
-                              {t("I’ll handle this")}
+                              <Hand size={18} aria-hidden="true" />{t("I’ll handle this")}
+                            </button>
+                          )}
+                          {canReview && (
+                            <button className="secondary row-action" disabled={!s.ready}
+                              aria-describedby={`medicine-${d.id} time-${d.id}`}
+                              onClick={() => setSelected({ id: d.id, review: true })}>
+                              <ClipboardCheck size={18} aria-hidden="true" />{t("Record as given")}
                             </button>
                           )}
                         </article>
@@ -481,7 +506,7 @@ export function Platform({
                           localDay(data.now, group.timezone) &&
                         (!d.outcome || d.outcome === "verify"),
                     ) && (
-                      <details>
+                      <details className="follow-up">
                         <summary>{t("Earlier doses needing follow-up")}</summary>
                         {doses
                           .filter(
@@ -493,7 +518,7 @@ export function Platform({
                           .map((d) => (
                             <button
                               key={d.id}
-                              onClick={() => setSelected(d.id)}
+                              onClick={() => setSelected({ id: d.id })}
                             >
                               {meds.find((m) => m.id === d.medication_id)?.name}{" "}
                               · {localDay(d.scheduled_at, group.timezone)}
@@ -501,10 +526,10 @@ export function Platform({
                           ))}
                       </details>
                     )}
-                  </>
+                  </section>
                 )}
                 {tab === "Medications" && (
-                  <fieldset disabled={!s.ready} className="manage-card">
+                  <fieldset disabled={!s.ready} className="manage-card medication-list">
                     {admin && patient && !patient.archived && !edit && (
                       <button
                         className="primary"
@@ -532,14 +557,14 @@ export function Platform({
                         <h3>
                           {m.name} {m.details.strength}
                         </h3>
-                        <p>
+                        <p className="med-directions">
                           {m.details.dosage} · {m.details.form} ·{" "}
                           {m.stopped
                             ? t("Discontinued")
                             : frequencyLabel(m.details, t)}
                         </p>
                         <p>
-                          {m.details.times?.join(", ")} · {group.timezone}
+                          {m.details.times?.join(", ")} · {timeZoneLabel(group.timezone, locale, data.now)}
                         </p>
                         <p>{m.details.instructions}</p>
                         {admin && !patient?.archived && !m.stopped && (
@@ -547,7 +572,7 @@ export function Platform({
                             <button onClick={() => setEdit(m.id)}>
                               {t("Edit schedule")}
                             </button>
-                            <button
+                            <button className="destructive"
                               onClick={() => {
                                 if (
                                   confirm(
@@ -577,7 +602,7 @@ export function Platform({
                         <button
                           className="history-entry"
                           key={e.id}
-                          onClick={() => setSelected(e.dose_id)}
+                          onClick={() => setSelected({ id: e.dose_id })}
                         >
                           <strong>
                             {t(eventLabel[e.kind] ?? e.kind)} ·{" "}
@@ -617,6 +642,8 @@ export function Platform({
                 )}
                 {chosen && patient && (
                   <PlatformDose
+                    key={chosen.id}
+                    review={selected?.review}
                     d={chosen}
                     med={meds.find((m) => m.id === chosen.medication_id)!}
                     patient={patient}
@@ -625,10 +652,10 @@ export function Platform({
                     user={user}
                     act={act}
                     ready={s.ready}
-                    close={() => setSelected("")}
+                    close={() => setSelected(null)}
                   />
                 )}
-              </>
+              </div>
             )}
           </>
         )}
@@ -666,16 +693,7 @@ function FamilyPanel({
         <h2>{t("Patient profile")}</h2>
         {patient && (
           <>
-            <h3>{patient.name}</h3>
-            {patient.details.picture && (
-              <Image
-                unoptimized
-                width={80}
-                height={80}
-                alt={t("Patient profile")}
-                src={patient.details.picture}
-              />
-            )}
+            <div className="patient-identity"><PatientPortrait patient={patient} /><h3>{patient.name}</h3></div>
             {([["preferred", "Preferred name"], ["dob", "Date of birth"], ["notes", "Care notes"]] as const).map(([key, label]) =>
               patient.details[key] && <p key={key}><strong>{t(label)}</strong> · {patient.details[key]}</p>
             )}

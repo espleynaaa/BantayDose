@@ -266,6 +266,12 @@ export const localDay = (value: string, zone: string) =>
     month: "2-digit",
     day: "2-digit",
   }).format(new Date(value));
+export function timeZoneLabel(zone: string, locale: string, value: string) {
+  if (zone === "Asia/Manila") return locale === "fil-PH" ? "Oras sa Maynila" : "Manila time";
+  const parts = new Intl.DateTimeFormat(locale, { timeZone: zone, timeZoneName: "longGeneric" })
+    .formatToParts(new Date(value));
+  return parts.find((part) => part.type === "timeZoneName")?.value ?? zone;
+}
 export const displayTime = (value: string, zone: string, locale = "en-PH") =>
   new Intl.DateTimeFormat(locale, {
     timeZone: zone,
